@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
-DEFAULTS = {"maxOutbound": 16, "maxInbound": 125, "mempoolSize": 300, "logLevel": "info"}
+DEFAULTS = {"maxOutbound": 16, "maxInbound": 200, "mempoolSize": 300, "logLevel": "info"}
 LIMITS = {"maxOutbound": (1, 128), "maxInbound": (0, 1000), "mempoolSize": (1, 16384)}
 FLAGS = {"maxOutbound": "--max-outbound", "maxInbound": "--max-inbound",
          "mempoolSize": "--mempool-size-mb", "logLevel": "--log-level"}

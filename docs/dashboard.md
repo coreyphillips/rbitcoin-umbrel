@@ -21,7 +21,7 @@ Mempool capacity is measured in transaction weight units. Upstream's `--mempool-
 | Setting | Default | Accepted values | Node flag |
 | --- | --- | --- | --- |
 | Outbound peer limit | 16 | 1 to 128 | `--max-outbound` |
-| Inbound peer limit | 125 | 0 to 1000 | `--max-inbound` |
+| Inbound peer limit | 200 | 0 to 1000 | `--max-inbound` |
 | Mempool capacity | 300 million WU | 1 to 16384 million WU | `--mempool-size-mb` |
 | Log detail | info | error, warn, info, debug, trace, off | `--log-level` |
 

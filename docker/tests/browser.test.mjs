@@ -25,7 +25,7 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   let mode = 'sync', blocks = 850420, reads = 0, failSave = false, revision = 'initial';
   const started = Math.floor(Date.now() / 1000) - 184200;
-  const defaults = { maxOutbound: 16, maxInbound: 125, mempoolSize: 300, logLevel: 'info' };
+  const defaults = { maxOutbound: 16, maxInbound: 200, mempoolSize: 300, logLevel: 'info' };
   let saved = { ...defaults };
   const json = value => ({ contentType: 'application/json', body: JSON.stringify(value) });
   await page.route('**/config.json', route => route.fulfill(json({ lan: 'umbrel.local:50011', internal: 'rbitcoin-node_node_1:50001', appVersion: 'preview' })));
