@@ -54,8 +54,10 @@ gallery:
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/1.png
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/2.png
 releaseNotes: >-
-  rbitcoin 0.10.99 upgrades the chain data from app 0.9.99-2 in place
-  and resumes from the saved height. This upgrade is one-way. To keep the
+  This app packages rbitcoin 0.10.99 from upstream's master branch
+  (commit f7229486), a development snapshot toward 0.11.0.
+  It upgrades chain data from app 0.9.99-2 in place and resumes from
+  the saved height. This upgrade is one-way. To keep the
   option to roll back, stop the app and copy its data directory before
   updating. Umbrel backups exclude that directory.
 
