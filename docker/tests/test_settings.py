@@ -21,9 +21,10 @@ class SettingsTest(unittest.TestCase):
     def test_defaults_and_persistence_across_relaunch(self):
         initial = self.settings.snapshot()
         self.assertEqual(initial['saved'], module.DEFAULTS)
+        self.assertEqual(initial['saved']['maxInbound'], 200)
         self.settings.launch_args(['--network', 'regtest'])
         self.assertFalse(self.settings.snapshot()['restartRequired'])
-        values = {**module.DEFAULTS, 'maxOutbound': 8, 'mempoolSize': 500}
+        values = {**module.DEFAULTS, 'maxOutbound': 8, 'maxInbound': 125, 'mempoolSize': 500}
         saved = self.settings.save(values, initial['revision'])
         self.assertTrue(saved['restartRequired'])
         reopened = module.Settings(self.directory.name)

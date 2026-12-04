@@ -9,11 +9,7 @@
 # build-image.yml and check-release.yml read these ARG lines.
 # RBITCOIN_VERSION is the workspace version in that commit's Cargo.toml (what
 # the binary reports), and the build refuses a commit that says otherwise.
-# The app follows upstream master, pinned to a commit and moved forward on
-# purpose, rather than the published releases: master is where upstream
-# works toward the next release (0.9.99 on the way to 0.10.0), and the 0.8.0
-# release predated the Electrum JSON-RPC batch support Beignet's client
-# needs (rbitcoin PR 1155, for issue 1152, released in 0.9.0).
+# The app follows upstream master. Each update selects a specific commit.
 #
 # The build uses the flags upstream's release build sets (nix/rbitcoin.nix:
 # release profile, no debuginfo, stripped symbols, crt-static, the build
@@ -22,11 +18,11 @@
 # reproducible: RBITCOIN_NODE_SHA256_AMD64 and RBITCOIN_NODE_SHA256_ARM64 are
 # its checksums for each platform, and a build that does not reproduce the
 # one for its platform fails instead of shipping.
-ARG RBITCOIN_VERSION=0.9.99
-ARG RBITCOIN_COMMIT=ee509bf0ba2546d9764f79775fb4215439494d9b
-ARG RBITCOIN_NODE_SHA256_AMD64=0e50f5c742e968d050dee52f7fbca8c8b01f34a9593f79cb26ee798f7f9e9e39
-ARG RBITCOIN_NODE_SHA256_ARM64=2dcfe71f56f88a806f80939bb56d822b6d4d25fc86055da985b30fa474993c1e
-ARG RUST_IMAGE=rust:1.95.0-alpine3.22@sha256:064dfc925d68d1a63f4fd2871bd7dc6e6ea56692989a487185855d62885d90aa
+ARG RBITCOIN_VERSION=0.10.99
+ARG RBITCOIN_COMMIT=f7229486b1446215d4feb11b57c82ddb4bf663f4
+ARG RBITCOIN_NODE_SHA256_AMD64=5b40c8313b68716049f6dd6833495c299347f16cfdd66556dad39c07103c2ec6
+ARG RBITCOIN_NODE_SHA256_ARM64=4780829f17c52503757cdab90c8e178c60269317c2f32fb5b1978e72f18ae823
+ARG RUST_IMAGE=rust:1.99.1-alpine3.22@sha256:9a744dc47d1ac2a7d17fc3cedfc8b4928b1696dfcba3274ab25bfb40988a9ff0
 ARG ALPINE_IMAGE=alpine:3.22@sha256:d406446bc05b82480756ce8f1287964d28768c23955fa9480d2a74a2eae7a654
 
 # ---- build: compile rbitcoin-node for the platform being assembled ----
@@ -39,10 +35,9 @@ FROM ${RUST_IMAGE} AS build
 ARG RBITCOIN_VERSION
 ARG RBITCOIN_COMMIT
 ARG TARGETARCH
-# git to fetch the commit. The gcc, musl-dev and binutils that build the two
-# C dependencies (secp256k1-sys and libmimalloc-sys) come with RUST_IMAGE,
-# so its digest pins them along with rustc.
-RUN apk add --no-cache git
+# Git fetches the source. The mimalloc build needs CMake, Make and a C++
+# compiler in addition to the C toolchain supplied by the Rust image.
+RUN apk add --no-cache git cmake make g++
 WORKDIR /build
 # The commit must be on upstream master, its Cargo.toml must say
 # RBITCOIN_VERSION, and its rust-toolchain.toml must name the Rust that
