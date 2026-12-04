@@ -4,7 +4,7 @@ name: rbitcoin
 tagline: A Rust Bitcoin full node that serves Electrum to your wallets
 icon: https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/icon.svg
 category: bitcoin
-version: "0.9.99-2"
+version: "0.10.99-1"
 port: 2114
 description: >-
   rbitcoin is a Bitcoin full node written in Rust that downloads and validates
@@ -24,16 +24,14 @@ description: >-
 
 
   Requirements. An x86_64 Umbrel such as Umbrel Home, or an arm64 one such as
-  a Raspberry Pi. Memory matters more than the processor: upstream sizes
-  following the chain tip at 16 GiB of RAM, so on a Raspberry Pi the first
-  sync is limited by the disk and takes much longer; give it an SSD. About
-  750 GiB of free disk for the full store, around 200 GiB of it hot. The first
-  sync takes a day or more. The node's data is excluded from Umbrel backups: it
-  is hundreds of GiB and can always be rebuilt from the network.
+  a Raspberry Pi. A 16 GiB machine can follow the chain tip. Plan for a
+  1 TB SSD. The full mainnet store used 762 GiB in November 2026 and grows
+  as new blocks arrive. The first sync can take a day or more on machines
+  with less memory or a slower drive. Umbrel backups exclude the chain data.
 
 
   Before 1.0 the on-disk format can change. When an update needs a fresh sync
-  the release notes say so, and you wipe the data and let it download again.
+  the release notes explain how to upgrade.
 
 
   The dashboard shows sync progress, block history, network traffic, peer
@@ -56,15 +54,16 @@ gallery:
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/1.png
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/2.png
 releaseNotes: >-
-  rbitcoin 0.9.99 now runs on arm64 Umbrels, such as a Raspberry Pi, as well
-  as x86_64 ones. Until this update the app installed on arm64 but its node
-  did not run; now it starts its first sync. Upstream sizes following the
-  chain tip at 16 GiB of RAM, so on a Raspberry Pi the first sync is limited
-  by the disk and takes much longer.
+  This app packages rbitcoin 0.10.99 from upstream's master branch
+  (commit f7229486), a development snapshot toward 0.11.0.
+  It upgrades chain data from app 0.9.99-2 in place and resumes from
+  the saved height. This upgrade is one-way. To keep the
+  option to roll back, stop the app and copy its data directory before
+  updating. Umbrel backups exclude that directory.
 
 
-  On x86_64 the node is the same build as 0.9.99-1, byte for byte. Nothing
-  changes there, and no fresh sync or data wipe is needed on either.
+  The default inbound peer limit is now 200. Existing saved limits carry
+  over. The update supports both x86_64 and arm64 Umbrels.
 dependencies: []
 backupIgnore:
   - data
