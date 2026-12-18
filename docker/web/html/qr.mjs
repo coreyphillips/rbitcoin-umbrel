@@ -168,7 +168,8 @@ export function qrMatrix(text) {
 
   for (const r of align) {
     for (const c of align) {
-      if (fixed[r][c]) continue;
+      // Skip only the three finder-pattern corners (alignment centers on timing lines at 6 are required in v7+).
+      if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           setFixed(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);

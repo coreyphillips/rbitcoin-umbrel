@@ -125,7 +125,10 @@ fn handle_request(service: &Arc<Mutex<WalletService>>, req: &mut Request) -> Res
         },
         (Method::Delete, "/wallet") => match svc.delete_wallet() {
             Ok(data) => json_response(200, &data),
-            Err(e) => error_response(500, &e),
+            Err(e) => {
+                let code = if e.contains("locked") { 401 } else { 500 };
+                error_response(code, &e)
+            }
         },
         (Method::Post, "/sync") => match read_json_body::<SyncRequest>(req) {
             Ok(body) => match svc.sync(body.full_scan) {

@@ -150,8 +150,10 @@ class WalletManager:
         except OSError:
             return False
 
-    def ensure_running(self):
+    def ensure_running(self, check_enabled=None):
         with self._lock:
+            if check_enabled is not None and not check_enabled():
+                raise PermissionError("Built-in on-chain wallet is disabled. Enable it in Settings.")
             if self._proc is not None and self._proc.poll() is None:
                 return
             if not os.path.exists(self.binary):
@@ -166,6 +168,9 @@ class WalletManager:
             self._proc = subprocess.Popen([self.binary], env=env)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
+            if check_enabled is not None and not check_enabled():
+                self.stop()
+                raise PermissionError("Built-in on-chain wallet is disabled. Enable it in Settings.")
             if self._proc.poll() is not None:
                 raise RuntimeError("Built-in wallet service exited during startup.")
             if self._is_healthy():
@@ -186,8 +191,8 @@ class WalletManager:
             proc.kill()
             proc.wait(timeout=2)
 
-    def proxy(self, method, target_path, body=b"", content_type=None):
-        self.ensure_running()
+    def proxy(self, method, target_path, body=b"", content_type=None, check_enabled=None):
+        self.ensure_running(check_enabled=check_enabled)
         conn = http.client.HTTPConnection(self.bind_host, self.bind_port, timeout=60)
         try:
             headers = {}
@@ -317,9 +322,18 @@ def handler_for(settings, source_guard=None, wallet_manager=None):
                     body = self.rfile.read(length)
 
             target_path = self.path[len("/wallet"):] or "/"
+            def is_enabled():
+                try:
+                    return bool(settings.saved().get("walletEnabled"))
+                except (OSError, ValueError, KeyError, TypeError):
+                    return False
             try:
-                status, data, resp_ct = wallet_manager.proxy(method, target_path, body=body, content_type=content_type)
+                status, data, resp_ct = wallet_manager.proxy(
+                    method, target_path, body=body, content_type=content_type, check_enabled=is_enabled
+                )
                 self.respond_raw(status, data, resp_ct)
+            except PermissionError as error:
+                self.respond(403, {"error": str(error)})
             except (OSError, RuntimeError) as error:
                 self.respond(503, {"error": str(error)})
 

@@ -104,6 +104,9 @@ try {
       const body = route.request().postDataJSON();
       return route.fulfill(json({ parent_txid: mockTxid, spent_outpoint: `${mockTxid}:1`, ancestor_tx_count: 1, ancestor_vsize: 141, ancestor_fee_sats: 400, ancestor_fee_rate_sat_vb: 2.84, ancestor_fee_known: true, child_vsize: 110, child_fee_sats: 2110, child_fee_rate_sat_vb: 19.18, effective_package_fee_rate_sat_vb: body.target_package_fee_rate_sat_vb, output_sats: 37890, preview: { psbt_base64: 'cHNidP8BAw==', txid: 'e'.repeat(64), vsize: 110, weight: 440, fee_sats: 2110, fee_rate_sat_vb: 19.18, total_input_sats: 40000, total_output_sats: 37890, change_sats: 37890, has_change: true, signals_rbf: true, strategy: 'cpfp', inputs: [{ outpoint: `${mockTxid}:1`, value: 40000, address: mockAddr, label: null }], outputs: [{ address: mockAddr, value: 37890, is_ours: true, is_change: true, vout: 0 }], warnings: [], can_sign: true } }));
     }
+    if (p === '/psbt/inspect') {
+      return route.fulfill(json({ txid: 'f'.repeat(64), vsize: 141, weight: 564, fee_sats: 423, fee_rate_sat_vb: 3.0, total_input_sats: 150000, total_output_sats: 149577, signals_rbf: true, is_finalized: false, can_sign: true, inputs: [{ outpoint: mockOutpoint, value: 150000, address: mockAddr, label: 'Savings' }], outputs: [{ address: 'bc1qrecipient000000000000000000000000000000', value: 50000, is_ours: false, is_change: false, vout: 0 }, { address: mockAddr, value: 99577, is_ours: true, is_change: true, vout: 1 }] }));
+    }
     return route.fulfill({ status: 404, ...json({ error: 'Not found' }) });
   });
   await page.route('**/node/readyz', route => route.fulfill({ status: mode === 'offline' ? 502 : mode === 'sync' || mode === 'index' ? 503 : 200, body: 'status' }));
@@ -153,10 +156,14 @@ try {
   assert.equal(await page.locator('#theme').inputValue(), 'system');
 
   // Built-in on-chain wallet is hidden by default until enabled in Settings.
+  // Toggling wallet on must preserve unsaved node settings edits.
   assert.equal(await page.locator('#nav-wallet').isHidden(), true);
+  await page.locator('#max-outbound').fill('12');
   await page.locator('label[for="wallet-enabled"]').click();
   await page.locator('#nav-wallet:not([hidden])').waitFor();
   assert.equal(saved.walletEnabled, true);
+  assert.equal(await page.locator('#max-outbound').inputValue(), '12', 'wallet toggle preserves unsaved node draft');
+  await page.locator('#max-outbound').fill('16');
   await page.locator('#nav-wallet').click();
   await page.getByText('Set up your on-chain wallet').waitFor();
   await page.locator('#w-create-pass').fill('super-secret-passphrase');
@@ -177,19 +184,31 @@ try {
   await page.getByRole('button', { name: 'Calculate CPFP' }).click();
   await page.getByText('CPFP Package Preview').waitFor();
 
-  // Test Coins (UTXO Control) -> Freeze -> Manual selection into Send
+  // Test Coins (UTXO Control) -> Manual selection into Send + unit conversion preserves draft amount
   await page.getByRole('tab', { name: /Coins/ }).click();
   await page.getByText('150,000 sats').first().waitFor();
   await page.getByLabel(`Select UTXO ${mockOutpoint}`).check();
   await page.getByRole('button', { name: 'Spend selected →' }).click();
   await page.locator('#send-addr-0').fill(mockAddr);
   await page.locator('#send-amt-0').fill('50000');
+  await page.locator('.unit-toggle button', { hasText: 'BTC' }).click();
+  assert.equal(await page.locator('#send-amt-0').inputValue(), '0.0005');
+  await page.locator('.unit-toggle button', { hasText: 'sats' }).click();
+  assert.equal(await page.locator('#send-amt-0').inputValue(), '50000');
   await page.getByRole('button', { name: 'Review transaction' }).click();
   await page.getByText('Sign & broadcast').waitFor();
 
   // Test Receive QR code
   await page.getByRole('tab', { name: /Receive/ }).click();
   assert.ok(await page.locator('.qr-frame svg').count());
+
+  // Test PSBT tab requires inspection showing recipients before Sign/Broadcast is enabled
+  await page.getByRole('tab', { name: /PSBT/ }).click();
+  await page.locator('#psbt-raw').fill('cHNidP8BAQ==');
+  assert.equal(await page.getByRole('button', { name: 'Sign & broadcast' }).isDisabled(), true);
+  await page.getByRole('button', { name: 'Inspect PSBT' }).click();
+  await page.getByText('bc1qrecipient000000000000000000000000000000').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Sign & broadcast' }).isDisabled(), false);
 
   await page.getByRole('link', { name: 'Connect a wallet', exact: true }).first().click();
   assert.equal(await page.locator('#lan').inputValue(), 'umbrel.local:50011');

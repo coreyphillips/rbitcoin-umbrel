@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseMetrics, snapshot, rate, chainProgress, syncPace, chartPaths, displaySettings } from '../web/html/model.mjs';
-import { formatSats, parseAmountToSats, parseBip21, buildBip21 } from '../web/html/wallet.mjs';
+import { formatSats, parseAmountToSats, parseBip21, buildBip21, formatBip329Jsonl, parseBip329Input } from '../web/html/wallet.mjs';
 import { qrMatrix, qrSvg } from '../web/html/qr.mjs';
 
 test('Prometheus parser handles labels, zero, missing and invalid numbers', () => {
@@ -98,4 +98,27 @@ test('QR generator builds valid square matrices and SVG for Bech32 and BIP21 URI
   const svg = qrSvg('bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.12345678&label=Umbrel+Wallet');
   assert.match(svg, /^<svg[^>]+viewBox="0 0 \d+ \d+"/);
   assert.match(svg, /<path d="M/);
+
+  // Long BIP21 URI (>= version 7, size 45+) must include alignment patterns sitting on timing lines (6, 22) and (22, 6).
+  const longUri = 'bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.12345678&label=Long+Hardware+Wallet+Withdrawal+Description+Check';
+  const mLong = qrMatrix(longUri);
+  assert.ok(mLong.length >= 45, `expected QR v7+ (>=45), got ${mLong.length}`);
+  const center = (mLong.length - 17) / 4 === 7 ? 22 : Math.floor((mLong.length - 13) / 2) + 6;
+  // Verify the 5x5 alignment pattern centered at (6, center) has dark center and light 3x3 ring.
+  assert.equal(mLong[6][center], 1);
+  assert.equal(mLong[5][center], 0);
+  assert.equal(mLong[7][center], 0);
+  assert.equal(mLong[4][center], 1);
+  assert.equal(mLong[8][center], 1);
+});
+
+test('BIP-329 labels export as JSON Lines and import both JSONL and JSON arrays', () => {
+  const records = [
+    { type: 'tx', ref: 'a'.repeat(64), label: 'Coffee' },
+    { type: 'addr', ref: 'bc1qexample', label: 'Savings' },
+  ];
+  const jsonl = formatBip329Jsonl(records);
+  assert.equal(jsonl.split('\n').length, 2);
+  assert.deepEqual(parseBip329Input(jsonl), records);
+  assert.deepEqual(parseBip329Input(JSON.stringify(records)), records);
 });

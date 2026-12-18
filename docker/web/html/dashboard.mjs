@@ -29,9 +29,10 @@ function toast(message) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3500);
 }
 async function request(url, options = {}) {
-  const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+  const { timeoutMs = 10000, ...fetchOptions } = options;
+  const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { cache: 'no-store', ...options, signal: controller.signal });
+    const response = await fetch(url, { cache: 'no-store', ...fetchOptions, signal: controller.signal });
     // Consume the body before clearing the timeout, including stalled responses.
     const text = await response.text();
     return { status: response.status, ok: response.ok, text };
@@ -236,10 +237,10 @@ function walletSettingMessage(text, error = false) {
   $('wallet-setting-message').hidden = !text; set('wallet-setting-message', text);
   $('wallet-setting-message').className = `notice small${error ? ' error' : ''}`;
 }
-function fillSettings(data) {
+function fillSettings(data, { preserveDraft = false } = {}) {
   settings = data;
   for (const key of NODE_KEYS) {
-    $('node-settings').elements.namedItem(key).value = data.saved[key];
+    if (!preserveDraft) $('node-settings').elements.namedItem(key).value = data.saved[key];
     set(`active-${key}`, data.lastLaunched ? `At last node launch: ${data.lastLaunched[key]}` : 'Not yet recorded at node launch');
   }
   const walletOn = Boolean(data.saved.walletEnabled);
@@ -283,7 +284,7 @@ $('wallet-enabled').addEventListener('change', async () => {
     });
     let data; try { data = JSON.parse(response.text); } catch { throw new Error('The settings service did not respond. Try again.'); }
     if (!response.ok) throw new Error(data.error || 'Wallet setting could not be saved.');
-    fillSettings(data);
+    fillSettings(data, { preserveDraft: true });
     walletSettingMessage(desired ? 'Built-in on-chain wallet is enabled. Open the Wallet tab to get started.' : 'Built-in on-chain wallet is disabled. Your encrypted wallet files remain stored safely.');
     toast(desired ? 'Built-in wallet enabled' : 'Built-in wallet disabled');
   } catch (error) {

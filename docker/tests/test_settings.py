@@ -163,7 +163,9 @@ class SettingsTest(unittest.TestCase):
             def stop(self):
                 self.running = False
 
-            def proxy(self, method, target_path, body=b'', content_type=None):
+            def proxy(self, method, target_path, body=b'', content_type=None, check_enabled=None):
+                if check_enabled is not None and not check_enabled():
+                    raise PermissionError('Built-in on-chain wallet is disabled. Enable it in Settings.')
                 self.ensure_running()
                 self.calls.append((method, target_path, body, content_type))
                 return 200, json.dumps({'ok': True, 'path': target_path}).encode(), 'application/json'
@@ -215,6 +217,12 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(fake.running)
         self.assertEqual(request('GET', '/wallet/status')[0], 403)
+
+    def test_wallet_manager_refuses_start_if_disabled_before_launch(self):
+        wm = module.WalletManager(self.directory.name, binary='/nonexistent-wallet-bin')
+        with self.assertRaises(PermissionError):
+            wm.ensure_running(check_enabled=lambda: False)
+        self.assertIsNone(wm._proc)
 
 
 if __name__ == '__main__':

@@ -28,7 +28,9 @@ use bdk_wallet::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const STORE_MAGIC: &[u8] = b"rbitcoin-wallet-v1";
 
@@ -154,6 +156,8 @@ pub struct ImportWatchOnlyRequest {
     pub external_descriptor: String,
     pub internal_descriptor: Option<String>,
     pub script_type: Option<ScriptType>,
+    pub master_fingerprint: Option<String>,
+    pub derivation_path: Option<String>,
     pub network: Option<String>,
 }
 
@@ -505,34 +509,74 @@ fn normalize_xpub_version(input: &str) -> Result<String, String> {
     Ok(bdk_wallet::bitcoin::base58::encode_check(&raw))
 }
 
+fn format_key_origin(
+    master_fingerprint: Option<&str>,
+    derivation_path: Option<&str>,
+    default_purpose: u32,
+    network: Network,
+) -> Result<String, String> {
+    let Some(fp_raw) = master_fingerprint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(String::new());
+    };
+    if fp_raw.len() != 8 || !fp_raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Master fingerprint must be 8 hexadecimal characters (e.g. 73c5da0a).".to_string());
+    }
+    let fp = fp_raw.to_lowercase();
+    let coin_type = if network == Network::Bitcoin { 0 } else { 1 };
+    let raw_path = derivation_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches('m').trim_start_matches('/').replace('\'', "h"))
+        .unwrap_or_else(|| format!("{default_purpose}h/{coin_type}h/0h"));
+    if raw_path.is_empty()
+        || !raw_path
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '/' | 'h' | 'H'))
+    {
+        return Err("Derivation path must look like 84h/0h/0h or m/84'/0'/0'.".to_string());
+    }
+    Ok(format!("[{fp}/{}]", raw_path.to_lowercase()))
+}
+
 pub fn normalize_watch_only_descriptors(
     external_input: &str,
     internal_input: Option<&str>,
     script_type: ScriptType,
+    master_fingerprint: Option<&str>,
+    derivation_path: Option<&str>,
+    network: Network,
 ) -> Result<(String, String, ScriptType), String> {
     let ext = external_input.trim();
     if ext.is_empty() {
         return Err("Provide an output descriptor or extended public key.".to_string());
     }
-    // Check if it looks like a raw xpub/tpub/zpub/vpub
+    // Check if it looks like a raw xpub/tpub/zpub/vpub/ypub/upub
     if !ext.contains('(') {
-        let inferred_script = if ext.starts_with("zpub") || ext.starts_with("vpub") {
-            ScriptType::Wpkh
-        } else if script_type == ScriptType::Custom {
-            ScriptType::Wpkh
+        let is_bip49 = ext.starts_with("ypub") || ext.starts_with("upub");
+        let is_bip84 = ext.starts_with("zpub") || ext.starts_with("vpub");
+        let (inferred_script, default_purpose) = if is_bip49 {
+            (ScriptType::Custom, 49)
+        } else if is_bip84 {
+            (ScriptType::Wpkh, 84)
+        } else if script_type == ScriptType::Taproot {
+            (ScriptType::Taproot, 86)
         } else {
-            script_type
+            (ScriptType::Wpkh, 84)
         };
         let xpub = normalize_xpub_version(ext)?;
-        let fn_name = match inferred_script {
-            ScriptType::Taproot => "tr",
-            _ => "wpkh",
+        let origin = format_key_origin(master_fingerprint, derivation_path, default_purpose, network)?;
+        let key_expr = format!("{origin}{xpub}");
+        let (ext_desc, int_desc) = if is_bip49 {
+            (
+                format!("sh(wpkh({key_expr}/0/*))"),
+                format!("sh(wpkh({key_expr}/1/*))"),
+            )
+        } else if inferred_script == ScriptType::Taproot {
+            (format!("tr({key_expr}/0/*)"), format!("tr({key_expr}/1/*)"))
+        } else {
+            (format!("wpkh({key_expr}/0/*)"), format!("wpkh({key_expr}/1/*)"))
         };
-        return Ok((
-            format!("{fn_name}({xpub}/0/*)"),
-            format!("{fn_name}({xpub}/1/*)"),
-            inferred_script,
-        ));
+        return Ok((ext_desc, int_desc, inferred_script));
     }
 
     // Strip checksum if present before multipath split (BDK re-computes checksum cleanly)
@@ -549,7 +593,7 @@ pub fn normalize_watch_only_descriptors(
         return Ok((ext.to_string(), int.to_string(), detected));
     }
 
-    // Support BIP-389 multipath `<0;1>` descriptors!
+    // Support BIP-389 multipath `<0;1>` descriptors (replaces all cosigner branches).
     if ext.contains("<0;1>") {
         let base = strip_checksum(ext);
         let e = base.replace("<0;1>", "0");
@@ -564,10 +608,11 @@ pub fn normalize_watch_only_descriptors(
         return Ok((e, i, detected));
     }
 
-    // If user pasted a `/0/*` external descriptor without change descriptor, derive `/1/*`.
+    // If user pasted a `/0/*` external descriptor without change descriptor, derive `/1/*`
+    // across every cosigner key so multisig descriptors stay on the matching change branch.
     let base = strip_checksum(ext);
     if base.contains("/0/*") {
-        let i = base.replacen("/0/*", "/1/*", 1);
+        let i = base.replace("/0/*", "/1/*");
         let detected = if base.starts_with("tr(") {
             ScriptType::Taproot
         } else if base.starts_with("wpkh(") {
@@ -578,7 +623,7 @@ pub fn normalize_watch_only_descriptors(
         return Ok((base, i, detected));
     }
 
-    Err("Provide both external and internal (change) descriptors, a multipath <0;1> descriptor, or an xpub/zpub.".to_string())
+    Err("Provide both external and internal (change) descriptors, a multipath <0;1> descriptor, or an xpub/zpub/ypub.".to_string())
 }
 
 impl WalletService {
@@ -593,30 +638,67 @@ impl WalletService {
         svc
     }
 
+    fn open_or_rebuild_wallet(
+        &self,
+        ext_desc: String,
+        int_desc: String,
+        network: Network,
+        extract_keys: bool,
+        meta: &mut WalletMetadata,
+    ) -> Result<(PersistedWallet<Store<ChangeSet>>, Store<ChangeSet>), String> {
+        let store_path = self.paths.bdk_store_path();
+        if let Ok((mut store, _)) = Store::<ChangeSet>::load_or_create(STORE_MAGIC, &store_path) {
+            let mut params = Wallet::load()
+                .descriptor(KeychainKind::External, Some(ext_desc.clone()))
+                .descriptor(KeychainKind::Internal, Some(int_desc.clone()))
+                .check_network(network);
+            if extract_keys {
+                #[allow(deprecated)]
+                {
+                    params = params.extract_keys();
+                }
+            }
+            if let Ok(Some(wallet)) = params.load_wallet(&mut store) {
+                return Ok((wallet, store));
+            }
+        }
+
+        // Recover gracefully if wallet.bdk was truncated/corrupted on an abrupt stop:
+        // secrets and descriptors live safely in meta.json/secrets.enc.json, so rebuild
+        // the chain cache cleanly and mark a full rescan needed.
+        if store_path.exists() {
+            let _ = std::fs::remove_file(&store_path);
+        }
+        let mut store = Store::<ChangeSet>::create(STORE_MAGIC, &store_path)
+            .map_err(|e| format!("Failed to recreate wallet cache: {e}"))?;
+        let mut wallet = Wallet::create(ext_desc, int_desc)
+            .network(network)
+            .create_wallet(&mut store)
+            .map_err(|e| format!("Failed to rebuild wallet from descriptors: {e}"))?;
+        let _ = wallet.reveal_next_address(KeychainKind::External);
+        wallet
+            .persist(&mut store)
+            .map_err(|e| format!("Failed to save rebuilt wallet cache: {e}"))?;
+        meta.full_scan_done = false;
+        let _ = self.paths.write_meta(meta);
+        Ok((wallet, store))
+    }
+
     fn try_autoload_watch_only(&mut self) -> Result<(), String> {
-        let Some(meta) = self.paths.read_meta()? else {
+        let Some(mut meta) = self.paths.read_meta()? else {
             return Ok(());
         };
         if meta.mode != WalletMode::WatchOnly {
             return Ok(());
         }
         let network = parse_network(&meta.network)?;
-        let (mut store, _) =
-            Store::<ChangeSet>::load_or_create(STORE_MAGIC, self.paths.bdk_store_path())
-                .map_err(|e| format!("Failed to open wallet store: {e}"))?;
-        let wallet = Wallet::load()
-            .descriptor(
-                KeychainKind::External,
-                Some(meta.external_descriptor_public.clone()),
-            )
-            .descriptor(
-                KeychainKind::Internal,
-                Some(meta.internal_descriptor_public.clone()),
-            )
-            .check_network(network)
-            .load_wallet(&mut store)
-            .map_err(|e| format!("Failed to load watch-only wallet: {e}"))?
-            .ok_or_else(|| "Wallet store was empty.".to_string())?;
+        let (wallet, store) = self.open_or_rebuild_wallet(
+            meta.external_descriptor_public.clone(),
+            meta.internal_descriptor_public.clone(),
+            network,
+            false,
+            &mut meta,
+        )?;
         self.loaded = Some(LoadedWallet {
             wallet,
             store,
@@ -789,42 +871,59 @@ impl WalletService {
             external_descriptor_private: ext_priv.clone(),
             internal_descriptor_private: int_priv.clone(),
         };
-        let secrets_json = serde_json::to_vec(&secrets)
-            .map_err(|e| format!("Failed to serialize wallet secrets: {e}"))?;
+        let secrets_json = Zeroizing::new(
+            serde_json::to_vec(&secrets)
+                .map_err(|e| format!("Failed to serialize wallet secrets: {e}"))?,
+        );
         let encrypted = encrypt_bytes(passphrase, &secrets_json)?;
 
         self.paths.ensure_dir()?;
-        let mut store = Store::<ChangeSet>::create(STORE_MAGIC, self.paths.bdk_store_path())
-            .map_err(|e| format!("Failed to initialize wallet store: {e}"))?;
-        let mut wallet = Wallet::create(ext_priv, int_priv)
-            .network(network)
-            .create_wallet(&mut store)
-            .map_err(|e| format!("Failed to create BDK wallet: {e}"))?;
-        // Reveal initial receive address #0 immediately so Receive works before first sync.
-        let _ = wallet.reveal_next_address(KeychainKind::External);
-        wallet
-            .persist(&mut store)
-            .map_err(|e| format!("Failed to save initial wallet state: {e}"))?;
+        // Remove any orphan store left by an earlier interrupted setup attempt.
+        if self.paths.bdk_store_path().exists() {
+            let _ = std::fs::remove_file(self.paths.bdk_store_path());
+        }
+        let setup_result: Result<(PersistedWallet<Store<ChangeSet>>, Store<ChangeSet>, WalletMetadata), String> = (|| {
+            let mut store = Store::<ChangeSet>::create(STORE_MAGIC, self.paths.bdk_store_path())
+                .map_err(|e| format!("Failed to initialize wallet store: {e}"))?;
+            let mut wallet = Wallet::create(ext_priv, int_priv)
+                .network(network)
+                .create_wallet(&mut store)
+                .map_err(|e| format!("Failed to create BDK wallet: {e}"))?;
+            // Reveal initial receive address #0 immediately so Receive works before first sync.
+            let _ = wallet.reveal_next_address(KeychainKind::External);
+            wallet
+                .persist(&mut store)
+                .map_err(|e| format!("Failed to save initial wallet state: {e}"))?;
 
-        let meta = WalletMetadata {
-            version: 1,
-            name: name
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "My Bitcoin Wallet".to_string()),
-            mode: WalletMode::Hot,
-            script_type,
-            network: network_name(network).to_string(),
-            external_descriptor_public: ext_pub,
-            internal_descriptor_public: int_pub,
-            created_at: now_unix(),
-            last_synced_at: None,
-            full_scan_done: false,
-            labels: LabelBook::default(),
+            let meta = WalletMetadata {
+                version: 1,
+                name: name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "My Bitcoin Wallet".to_string()),
+                mode: WalletMode::Hot,
+                script_type,
+                network: network_name(network).to_string(),
+                external_descriptor_public: ext_pub,
+                internal_descriptor_public: int_pub,
+                created_at: now_unix(),
+                last_synced_at: None,
+                full_scan_done: false,
+                labels: LabelBook::default(),
+            };
+
+            self.paths.write_secrets(&encrypted)?;
+            self.paths.write_meta(&meta)?;
+            Ok((wallet, store, meta))
+        })();
+
+        let (wallet, store, meta) = match setup_result {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                let _ = self.paths.wipe_all();
+                return Err(err);
+            }
         };
-
-        self.paths.write_secrets(&encrypted)?;
-        self.paths.write_meta(&meta)?;
 
         self.loaded = Some(LoadedWallet {
             wallet,
@@ -848,46 +947,57 @@ impl WalletService {
             &req.external_descriptor,
             req.internal_descriptor.as_deref(),
             req.script_type.unwrap_or(ScriptType::Wpkh),
+            req.master_fingerprint.as_deref(),
+            req.derivation_path.as_deref(),
+            network,
         )?;
 
         self.paths.ensure_dir()?;
-        let mut store = Store::<ChangeSet>::create(STORE_MAGIC, self.paths.bdk_store_path())
-            .map_err(|e| format!("Failed to create wallet store: {e}"))?;
-        let mut wallet = match Wallet::create(ext_desc.clone(), int_desc.clone())
-            .network(network)
-            .create_wallet(&mut store)
-        {
-            Ok(w) => w,
-            Err(e) => {
+        if self.paths.bdk_store_path().exists() {
+            let _ = std::fs::remove_file(self.paths.bdk_store_path());
+        }
+        let setup_result: Result<(PersistedWallet<Store<ChangeSet>>, Store<ChangeSet>, WalletMetadata), String> = (|| {
+            let mut store = Store::<ChangeSet>::create(STORE_MAGIC, self.paths.bdk_store_path())
+                .map_err(|e| format!("Failed to create wallet store: {e}"))?;
+            let mut wallet = Wallet::create(ext_desc.clone(), int_desc.clone())
+                .network(network)
+                .create_wallet(&mut store)
+                .map_err(|e| format!("Invalid descriptor for {}: {e}", network_name(network)))?;
+            let ext_pub = wallet.public_descriptor(KeychainKind::External).to_string();
+            let int_pub = wallet.public_descriptor(KeychainKind::Internal).to_string();
+            let _ = wallet.reveal_next_address(KeychainKind::External);
+            wallet
+                .persist(&mut store)
+                .map_err(|e| format!("Failed to save wallet store: {e}"))?;
+
+            let meta = WalletMetadata {
+                version: 1,
+                name: req
+                    .name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Watch-Only Wallet".to_string()),
+                mode: WalletMode::WatchOnly,
+                script_type: detected_script,
+                network: network_name(network).to_string(),
+                external_descriptor_public: ext_pub,
+                internal_descriptor_public: int_pub,
+                created_at: now_unix(),
+                last_synced_at: None,
+                full_scan_done: false,
+                labels: LabelBook::default(),
+            };
+            self.paths.write_meta(&meta)?;
+            Ok((wallet, store, meta))
+        })();
+
+        let (wallet, store, meta) = match setup_result {
+            Ok(tuple) => tuple,
+            Err(err) => {
                 let _ = self.paths.wipe_all();
-                return Err(format!("Invalid descriptor for {}: {e}", network_name(network)));
+                return Err(err);
             }
         };
-        let ext_pub = wallet.public_descriptor(KeychainKind::External).to_string();
-        let int_pub = wallet.public_descriptor(KeychainKind::Internal).to_string();
-        let _ = wallet.reveal_next_address(KeychainKind::External);
-        wallet
-            .persist(&mut store)
-            .map_err(|e| format!("Failed to save wallet store: {e}"))?;
-
-        let meta = WalletMetadata {
-            version: 1,
-            name: req
-                .name
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Watch-Only Wallet".to_string()),
-            mode: WalletMode::WatchOnly,
-            script_type: detected_script,
-            network: network_name(network).to_string(),
-            external_descriptor_public: ext_pub,
-            internal_descriptor_public: int_pub,
-            created_at: now_unix(),
-            last_synced_at: None,
-            full_scan_done: false,
-            labels: LabelBook::default(),
-        };
-        self.paths.write_meta(&meta)?;
 
         self.loaded = Some(LoadedWallet {
             wallet,
@@ -903,7 +1013,7 @@ impl WalletService {
         if self.loaded.is_some() {
             return self.status();
         }
-        let meta = self
+        let mut meta = self
             .paths
             .read_meta()?
             .ok_or_else(|| "No wallet has been set up yet.".to_string())?;
@@ -920,24 +1030,13 @@ impl WalletService {
             .map_err(|_| "Corrupt decrypted wallet payload.".to_string())?;
         let network = parse_network(&meta.network)?;
 
-        let (mut store, _) =
-            Store::<ChangeSet>::load_or_create(STORE_MAGIC, self.paths.bdk_store_path())
-                .map_err(|e| format!("Failed to open wallet store: {e}"))?;
-        #[allow(deprecated)]
-        let wallet = Wallet::load()
-            .descriptor(
-                KeychainKind::External,
-                Some(secrets.external_descriptor_private.clone()),
-            )
-            .descriptor(
-                KeychainKind::Internal,
-                Some(secrets.internal_descriptor_private.clone()),
-            )
-            .extract_keys()
-            .check_network(network)
-            .load_wallet(&mut store)
-            .map_err(|e| format!("Failed to load wallet: {e}"))?
-            .ok_or_else(|| "Wallet store was empty.".to_string())?;
+        let (wallet, store) = self.open_or_rebuild_wallet(
+            secrets.external_descriptor_private.clone(),
+            secrets.internal_descriptor_private.clone(),
+            network,
+            true,
+            &mut meta,
+        )?;
 
         self.loaded = Some(LoadedWallet {
             wallet,
@@ -981,6 +1080,11 @@ impl WalletService {
     }
 
     pub fn delete_wallet(&mut self) -> Result<WalletStatusResponse, String> {
+        if let Some(meta) = self.paths.read_meta()? {
+            if meta.mode == WalletMode::Hot && self.loaded.is_none() {
+                return Err("Wallet is locked. Unlock it before deleting.".to_string());
+            }
+        }
         self.loaded = None;
         self.paths.wipe_all()?;
         self.status()
@@ -1459,6 +1563,23 @@ impl WalletService {
         })
     }
 
+    fn has_key_origin(loaded: &LoadedWallet) -> bool {
+        loaded.meta.external_descriptor_public.contains('[')
+            && loaded.meta.internal_descriptor_public.contains('[')
+    }
+
+    fn unmark_preview_change(loaded: &mut LoadedWallet, psbt: &Psbt) {
+        for txout in &psbt.unsigned_tx.output {
+            if let Some(&(KeychainKind::Internal, idx)) = loaded
+                .wallet
+                .spk_index()
+                .index_of_spk(txout.script_pubkey.clone())
+            {
+                loaded.wallet.unmark_used(KeychainKind::Internal, idx);
+            }
+        }
+    }
+
     pub fn build_tx(&mut self, req: BuildTxRequest) -> Result<TxPreviewResponse, String> {
         let loaded = self.require_loaded_mut()?;
         if req.recipients.is_empty() {
@@ -1496,6 +1617,12 @@ impl WalletService {
 
         let locked = Self::locked_outpoints(loaded);
         let locked_set: HashSet<OutPoint> = locked.iter().copied().collect();
+        let unconfirmed_set: HashSet<OutPoint> = loaded
+            .wallet
+            .list_unspent()
+            .filter(|u| matches!(u.chain_position, ChainPosition::Unconfirmed { .. }))
+            .map(|u| u.outpoint)
+            .collect();
 
         let manual_outpoints: Vec<OutPoint> = match &req.selected_utxos {
             Some(list) if !list.is_empty() => {
@@ -1506,6 +1633,11 @@ impl WalletService {
                     if locked_set.contains(&op) {
                         return Err(format!(
                             "UTXO {op} is frozen. Unfreeze it in Coins before spending."
+                        ));
+                    }
+                    if confirmed_only && unconfirmed_set.contains(&op) {
+                        return Err(format!(
+                            "UTXO {op} is unconfirmed. Uncheck 'Spend confirmed coins only' or deselect it."
                         ));
                     }
                     ops.push(op);
@@ -1519,10 +1651,15 @@ impl WalletService {
             return Err("Select at least one UTXO for manual coin selection.".to_string());
         }
 
+        let include_global_xpubs = Self::has_key_origin(loaded);
+
         macro_rules! configure_and_finish {
             ($builder:expr) => {{
                 let mut b = $builder;
-                b.fee_rate(fee_rate).add_global_xpubs();
+                b.fee_rate(fee_rate);
+                if include_global_xpubs {
+                    b.add_global_xpubs();
+                }
                 if !locked.is_empty() {
                     b.unspendable(locked.clone());
                 }
@@ -1592,8 +1729,9 @@ impl WalletService {
             }
         };
 
-        // Persist any newly revealed internal change address index.
-        let _ = loaded.wallet.persist(&mut loaded.store);
+        // Release preview-only internal change index reservations so abandoned previews
+        // never push real change outputs past the recovery gap limit.
+        Self::unmark_preview_change(loaded, &psbt);
         Self::summarize_psbt(loaded, &psbt, &strategy)
     }
 
@@ -1623,20 +1761,51 @@ impl WalletService {
             }
         }
 
-        let psbt = if cancel_to_self {
+        let include_global_xpubs = Self::has_key_origin(loaded);
+
+        let (psbt, preview) = if cancel_to_self {
             // Replace by clearing external recipients and draining the original inputs back to self.
-            let dest = loaded.wallet.reveal_next_address(KeychainKind::Internal);
-            let mut b = loaded
-                .wallet
-                .build_fee_bump(txid)
-                .map_err(|e| format!("Cannot cancel transaction: {e}"))?;
-            b.set_recipients(vec![])
-                .drain_to(dest.address.script_pubkey())
-                .fee_rate(new_fee_rate)
-                .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
-                .add_global_xpubs();
-            b.finish()
-                .map_err(|e| format!("Could not build RBF cancel transaction: {e}"))?
+            let dest = loaded.wallet.next_unused_address(KeychainKind::Internal);
+            let dest_script = dest.address.script_pubkey();
+
+            let build_cancel = |loaded: &mut LoadedWallet, abs_fee: Option<u64>| -> Result<Psbt, String> {
+                let mut b = loaded
+                    .wallet
+                    .build_fee_bump(txid)
+                    .map_err(|e| format!("Cannot cancel transaction: {e}"))?;
+                b.set_recipients(vec![])
+                    .drain_to(dest_script.clone())
+                    .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
+                if let Some(fee) = abs_fee {
+                    b.fee_absolute(Amount::from_sat(fee));
+                } else {
+                    b.fee_rate(new_fee_rate);
+                }
+                if include_global_xpubs {
+                    b.add_global_xpubs();
+                }
+                b.finish()
+                    .map_err(|e| format!("Could not build RBF cancel transaction: {e}"))
+            };
+
+            let first_psbt = build_cancel(loaded, None)?;
+            let first_preview = Self::summarize_psbt(loaded, &first_psbt, "rbf_cancel")?;
+            // Enforce BIP 125 rules 3 & 4: replacement must pay strictly more absolute fee
+            // than the original tx plus at least 1 sat/vB for its own size, even when
+            // cancelling a large batched payment shrinks vsize dramatically.
+            if let Some(old_fee) = orig_fee {
+                let min_bip125_fee = old_fee.saturating_add(first_preview.vsize.max(1));
+                if first_preview.fee_sats < min_bip125_fee {
+                    Self::unmark_preview_change(loaded, &first_psbt);
+                    let second_psbt = build_cancel(loaded, Some(min_bip125_fee))?;
+                    let second_preview = Self::summarize_psbt(loaded, &second_psbt, "rbf_cancel")?;
+                    (second_psbt, second_preview)
+                } else {
+                    (first_psbt, first_preview)
+                }
+            } else {
+                (first_psbt, first_preview)
+            }
         } else {
             let locked = Self::locked_outpoints(loaded);
             let mut b = loaded
@@ -1644,21 +1813,21 @@ impl WalletService {
                 .build_fee_bump(txid)
                 .map_err(|e| format!("Cannot bump fee for this transaction: {e}"))?;
             b.fee_rate(new_fee_rate)
-                .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
-                .add_global_xpubs();
+                .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
+            if include_global_xpubs {
+                b.add_global_xpubs();
+            }
             if !locked.is_empty() {
                 b.unspendable(locked);
             }
-            b.finish()
-                .map_err(|e| format!("Could not build RBF replacement: {e}"))?
+            let p = b
+                .finish()
+                .map_err(|e| format!("Could not build RBF replacement: {e}"))?;
+            let prev = Self::summarize_psbt(loaded, &p, "rbf")?;
+            (p, prev)
         };
 
-        let _ = loaded.wallet.persist(&mut loaded.store);
-        let preview = Self::summarize_psbt(
-            loaded,
-            &psbt,
-            if cancel_to_self { "rbf_cancel" } else { "rbf" },
-        )?;
+        Self::unmark_preview_change(loaded, &psbt);
         let fee_delta = orig_fee.map(|old| preview.fee_sats as i64 - old as i64);
 
         Ok(RbfPreviewResponse {
@@ -1731,6 +1900,7 @@ impl WalletService {
             needed_for_package.max(min_child_fee).max(1)
         };
 
+        let include_global_xpubs = Self::has_key_origin(loaded);
         let mut child_fee = calc_child_fee(est_child_vsize);
         let build_child = |loaded: &mut LoadedWallet, abs_fee: u64| -> Result<Psbt, String> {
             let mut b = loaded.wallet.build_tx();
@@ -1739,8 +1909,10 @@ impl WalletService {
                 .manually_selected_only()
                 .drain_to(dest_script.clone())
                 .fee_absolute(Amount::from_sat(abs_fee))
-                .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME)
-                .add_global_xpubs();
+                .set_exact_sequence(Sequence::ENABLE_RBF_NO_LOCKTIME);
+            if include_global_xpubs {
+                b.add_global_xpubs();
+            }
             b.finish()
                 .map_err(|e| format!("Parent output ({} sats) is too small to cover the required CPFP fee ({abs_fee} sats): {e}", target_utxo.txout.value.to_sat()))
         };
@@ -1756,9 +1928,8 @@ impl WalletService {
         } else {
             (psbt_first, preview_first)
         };
-        let _ = psbt;
 
-        let _ = loaded.wallet.persist(&mut loaded.store);
+        Self::unmark_preview_change(loaded, &psbt);
         let total_pkg_fee = ancestor_fee_sats.saturating_add(preview.fee_sats);
         let total_pkg_vsize = ancestor_vsize.saturating_add(preview.vsize).max(1);
         let effective_package_fee_rate_sat_vb =
@@ -1789,7 +1960,6 @@ impl WalletService {
         let loaded = self.require_loaded_mut()?;
         let dest = loaded.wallet.next_unused_address(KeychainKind::External);
         let dest_addr = dest.address.to_string();
-        let _ = loaded.wallet.persist(&mut loaded.store);
 
         let strategy = if req.selected_utxos.as_ref().is_some_and(|v| !v.is_empty()) {
             "manual".to_string()
@@ -1894,10 +2064,16 @@ impl WalletService {
             let _ = paths.write_meta(&loaded.meta);
         }
 
-        // Best-effort quick sync so the newly broadcast tx appears immediately in activity.
-        let _ = sync_wallet(&electrum, &mut loaded.wallet, &mut loaded.store, false);
-        loaded.meta.last_synced_at = Some(now_unix());
-        let _ = paths.write_meta(&loaded.meta);
+        // Record the broadcast transaction locally right away instead of blocking the
+        // HTTP response on an Electrum sync (which could time out after broadcast succeeded).
+        let mut tx_update = bdk_wallet::chain::TxUpdate::<bdk_wallet::chain::ConfirmationBlockTime>::default();
+        tx_update.txs.push(Arc::new(tx));
+        tx_update.seen_ats.insert((txid, now_unix()));
+        let _ = loaded.wallet.apply_update(bdk_wallet::Update {
+            tx_update,
+            ..Default::default()
+        });
+        let _ = loaded.wallet.persist(&mut loaded.store);
 
         Ok(BroadcastResponse {
             txid: txid.to_string(),
@@ -1984,8 +2160,15 @@ fn compute_unconfirmed_ancestors(
 
         for txin in &tx.input {
             let prev = txin.previous_output.txid;
-            if !confirmed_set.contains(&prev) && loaded.wallet.tx_graph().get_tx(prev).is_some() {
+            if confirmed_set.contains(&prev) {
+                continue;
+            }
+            if loaded.wallet.tx_graph().get_tx(prev).is_some() {
                 stack.push(prev);
+            } else {
+                // External input whose parent tx is outside our wallet graph may itself
+                // be unconfirmed; do not overstate full ancestor package completeness.
+                all_fees_known = false;
             }
         }
     }
@@ -2147,6 +2330,8 @@ mod tests {
                 external_descriptor: multipath,
                 internal_descriptor: None,
                 script_type: Some(ScriptType::Wpkh),
+                master_fingerprint: None,
+                derivation_path: None,
                 network: Some("regtest".to_string()),
             })
             .unwrap();
@@ -2402,6 +2587,278 @@ mod tests {
             .unwrap();
         assert_eq!(imported, 1);
         assert_eq!(svc.export_labels().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_account_xpub_and_ypub_watch_only_build_psbt() {
+        let dir = temp_wallet_dir("bare_xpub");
+        let mut svc = make_service(&dir);
+
+        let mnemonic = Mnemonic::parse_in_normalized(
+            Language::English,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let seed = mnemonic.to_seed("");
+        let master = Xpriv::new_master(Network::Bitcoin, &seed).unwrap();
+        let secp = Secp256k1::new();
+        let path = bdk_wallet::bitcoin::bip32::DerivationPath::from_str("m/84'/0'/0'").unwrap();
+        let acct_xpub = bdk_wallet::bitcoin::bip32::Xpub::from_priv(
+            &secp,
+            &master.derive_priv(&secp, &path).unwrap(),
+        )
+        .to_string();
+
+        // 1) Bare account xpub without origin must still build a PSBT cleanly.
+        svc.import_watch_only(ImportWatchOnlyRequest {
+            name: Some("Bare xpub".to_string()),
+            external_descriptor: acct_xpub.clone(),
+            internal_descriptor: None,
+            script_type: Some(ScriptType::Wpkh),
+            master_fingerprint: None,
+            derivation_path: None,
+            network: Some("mainnet".to_string()),
+        })
+        .unwrap();
+        let loaded = svc.loaded.as_mut().unwrap();
+        let _ = fund_wallet_utxo(loaded, 100_000, Some(100), 42);
+        let dest = loaded
+            .wallet
+            .reveal_next_address(KeychainKind::External)
+            .address
+            .to_string();
+        let preview = svc
+            .build_tx(BuildTxRequest {
+                recipients: vec![RecipientInput {
+                    address: dest,
+                    amount_sats: Some(25_000),
+                }],
+                send_max: Some(false),
+                fee_rate_sat_vb: 3.0,
+                strategy: Some("bnb".to_string()),
+                selected_utxos: None,
+                enable_rbf: Some(true),
+                confirmed_only: Some(true),
+            })
+            .unwrap();
+        assert!(!preview.psbt_base64.is_empty());
+        assert!(!preview.can_sign);
+
+        // 2) Same xpub with master fingerprint + derivation path attaches origin and global xpubs.
+        svc.delete_wallet().unwrap();
+        let fp = hex::encode(master.fingerprint(&secp).to_bytes());
+        let st = svc
+            .import_watch_only(ImportWatchOnlyRequest {
+                name: Some("Origin xpub".to_string()),
+                external_descriptor: acct_xpub.clone(),
+                internal_descriptor: None,
+                script_type: Some(ScriptType::Wpkh),
+                master_fingerprint: Some(fp.clone()),
+                derivation_path: Some("m/84'/0'/0'".to_string()),
+                network: Some("mainnet".to_string()),
+            })
+            .unwrap();
+        let ext_str = st.external_descriptor_public.as_deref().unwrap();
+        assert!(
+            ext_str.contains(&format!("[{fp}/84'/0'/0']"))
+                || ext_str.contains(&format!("[{fp}/84h/0h/0h]")),
+            "unexpected descriptor: {ext_str}"
+        );
+
+        // 3) ypub must map to sh(wpkh(...)) instead of native SegWit wpkh(...).
+        let mut raw_xpub = bdk_wallet::bitcoin::base58::decode_check(&acct_xpub).unwrap();
+        raw_xpub[0..4].copy_from_slice(&[0x04, 0x9D, 0x7C, 0xB2]); // ypub
+        let ypub = bdk_wallet::bitcoin::base58::encode_check(&raw_xpub);
+        let (y_ext, y_int, y_script) =
+            normalize_watch_only_descriptors(&ypub, None, ScriptType::Wpkh, None, None, Network::Bitcoin)
+                .unwrap();
+        assert!(y_ext.starts_with("sh(wpkh("));
+        assert!(y_int.starts_with("sh(wpkh("));
+        assert_eq!(y_script, ScriptType::Custom);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multisig_descriptor_derives_change_for_all_cosigners() {
+        let ext = "wsh(sortedmulti(2,[11111111/48h/1h/0h/2h]tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*,[22222222/48h/1h/0h/2h]tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*))";
+        let (e, i, _) =
+            normalize_watch_only_descriptors(ext, None, ScriptType::Custom, None, None, Network::Regtest)
+                .unwrap();
+        assert_eq!(e.matches("/0/*").count(), 2);
+        assert_eq!(i.matches("/1/*").count(), 2);
+        assert_eq!(i.matches("/0/*").count(), 0);
+    }
+
+    #[test]
+    fn abandoned_previews_do_not_burn_change_indices_and_manual_respects_confirmed_only() {
+        let dir = temp_wallet_dir("gap_and_conf");
+        let mut svc = make_service(&dir);
+        svc.create_wallet(CreateWalletRequest {
+            name: None,
+            word_count: Some(12),
+            script_type: Some(ScriptType::Wpkh),
+            bip39_passphrase: None,
+            passphrase: "test-passphrase-123".to_string(),
+            network: Some("regtest".to_string()),
+        })
+        .unwrap();
+
+        let loaded = svc.loaded.as_mut().unwrap();
+        let _ = fund_wallet_utxo(loaded, 100_000, Some(100), 11);
+        let unconf_op = fund_wallet_utxo(loaded, 50_000, None, 12);
+        let recipient = loaded
+            .wallet
+            .reveal_next_address(KeychainKind::External)
+            .address
+            .to_string();
+
+        // 30 consecutive abandoned previews must all reuse internal index 0.
+        let mut change_addrs = HashSet::new();
+        for _ in 0..30 {
+            let p = svc
+                .build_tx(BuildTxRequest {
+                    recipients: vec![RecipientInput {
+                        address: recipient.clone(),
+                        amount_sats: Some(15_000),
+                    }],
+                    send_max: Some(false),
+                    fee_rate_sat_vb: 2.0,
+                    strategy: Some("bnb".to_string()),
+                    selected_utxos: None,
+                    enable_rbf: Some(true),
+                    confirmed_only: Some(true),
+                })
+                .unwrap();
+            let ch = p.outputs.iter().find(|o| o.is_change).unwrap();
+            change_addrs.insert(ch.address.clone());
+        }
+        assert_eq!(change_addrs.len(), 1);
+
+        // Manual selection with confirmed_only=true must reject an unconfirmed UTXO.
+        let err = svc
+            .build_tx(BuildTxRequest {
+                recipients: vec![RecipientInput {
+                    address: recipient,
+                    amount_sats: Some(10_000),
+                }],
+                send_max: Some(false),
+                fee_rate_sat_vb: 2.0,
+                strategy: Some("manual".to_string()),
+                selected_utxos: Some(vec![unconf_op.to_string()]),
+                enable_rbf: Some(true),
+                confirmed_only: Some(true),
+            })
+            .unwrap_err();
+        assert!(err.contains("unconfirmed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_delete_rejected_and_truncated_cache_recovers_on_unlock() {
+        let dir = temp_wallet_dir("lock_del_recover");
+        let mut svc = make_service(&dir);
+        svc.create_wallet(CreateWalletRequest {
+            name: None,
+            word_count: Some(12),
+            script_type: Some(ScriptType::Wpkh),
+            bip39_passphrase: None,
+            passphrase: "test-passphrase-123".to_string(),
+            network: Some("regtest".to_string()),
+        })
+        .unwrap();
+
+        svc.lock().unwrap();
+        // Deleting while locked must fail!
+        assert!(svc.delete_wallet().is_err());
+
+        // Truncate wallet.bdk cache to simulate interrupted append during SIGTERM.
+        let store_path = svc.paths.bdk_store_path();
+        let data = std::fs::read(&store_path).unwrap();
+        std::fs::write(&store_path, &data[..data.len().saturating_sub(5)]).unwrap();
+
+        // Unlock must recover gracefully and rebuild wallet.bdk instead of bricking access.
+        let unlocked = svc.unlock("test-passphrase-123").unwrap();
+        assert!(unlocked.unlocked);
+        assert!(unlocked.can_sign);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rbf_cancel_of_batched_tx_enforces_bip125_absolute_fee() {
+        let dir = temp_wallet_dir("rbf_bip125");
+        let mut svc = make_service(&dir);
+        svc.create_wallet(CreateWalletRequest {
+            name: None,
+            word_count: Some(12),
+            script_type: Some(ScriptType::Wpkh),
+            bip39_passphrase: None,
+            passphrase: "test-passphrase-123".to_string(),
+            network: Some("regtest".to_string()),
+        })
+        .unwrap();
+
+        let loaded = svc.loaded.as_mut().unwrap();
+        let _ = fund_wallet_utxo(loaded, 500_000, Some(100), 77);
+        let ext_addr = Address::p2wpkh(
+            &bdk_wallet::bitcoin::CompressedPublicKey::from_slice(&[
+                0x02, 0x50, 0x86, 0x3a, 0xd6, 0x4a, 0x87, 0xae, 0x8a, 0x2f, 0xe8, 0x3c, 0x1a, 0xf1,
+                0xa8, 0x40, 0x3c, 0xb5, 0x3f, 0x53, 0xe4, 0x86, 0xd8, 0x51, 0x1d, 0xad, 0x8a, 0x04,
+                0x88, 0x7e, 0x5b, 0x23, 0x52,
+            ])
+            .unwrap(),
+            Network::Regtest,
+        );
+
+        // Build a 10-recipient batched payment at 2 sat/vB (~800+ sat fee).
+        let recipients: Vec<RecipientInput> = (0..10)
+            .map(|_| RecipientInput {
+                address: ext_addr.to_string(),
+                amount_sats: Some(10_000),
+            })
+            .collect();
+        let batched = svc
+            .build_tx(BuildTxRequest {
+                recipients,
+                send_max: Some(false),
+                fee_rate_sat_vb: 2.0,
+                strategy: Some("bnb".to_string()),
+                selected_utxos: None,
+                enable_rbf: Some(true),
+                confirmed_only: Some(true),
+            })
+            .unwrap();
+        let (signed_b64, _) = svc.sign_psbt(&batched.psbt_base64).unwrap();
+        let signed_tx = parse_psbt_str(&signed_b64).unwrap().extract_tx().unwrap();
+        let batched_txid = signed_tx.compute_txid();
+        {
+            let loaded = svc.loaded.as_mut().unwrap();
+            let mut tx_update = TxUpdate::<ConfirmationBlockTime>::default();
+            tx_update.txs.push(Arc::new(signed_tx));
+            tx_update.seen_ats.insert((batched_txid, 1_700_300_000));
+            loaded
+                .wallet
+                .apply_update(bdk_wallet::Update {
+                    tx_update,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // Cancel at 3 sat/vB: even though 1-output cancel is ~110 vB (330 sats at 3 sat/vB),
+        // BIP 125 rules 3 & 4 require fee >= orig_fee + replacement_vsize!
+        let cancel = svc
+            .build_rbf(BuildRbfRequest {
+                txid: batched_txid.to_string(),
+                fee_rate_sat_vb: 3.0,
+                cancel_to_self: Some(true),
+            })
+            .unwrap();
+        assert!(cancel.preview.fee_sats >= batched.fee_sats + cancel.preview.vsize);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

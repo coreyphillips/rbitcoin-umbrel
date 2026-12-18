@@ -3,7 +3,7 @@ import { qrSvg } from './qr.mjs';
 const UNIT_KEY = 'rbitcoin.wallet.unit';
 
 export function formatSats(sats, unit = 'sats', { signed = false } = {}) {
-  if (!Number.isFinite(sats)) return '—';
+  if (!Number.isFinite(sats)) return 'n/a';
   const sign = signed ? (sats > 0 ? '+' : sats < 0 ? '−' : '') : (sats < 0 ? '−' : '');
   const abs = Math.abs(Math.round(sats));
   if (unit === 'btc') {
@@ -47,6 +47,31 @@ export function buildBip21(address, amountSats, label) {
   if (label && label.trim()) params.set('label', label.trim());
   const qs = params.toString();
   return qs ? `bitcoin:${address}?${qs}` : `bitcoin:${address}`;
+}
+
+export function formatBip329Jsonl(records) {
+  return (records || []).map(rec => JSON.stringify(rec)).join('\n');
+}
+
+export function parseBip329Input(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) throw new Error('Paste BIP-329 JSON Lines (one JSON object per line) or a JSON array.');
+  if (trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed)) throw new Error('Expected a JSON array or JSON Lines.');
+    return parsed;
+  }
+  const records = [];
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const obj = JSON.parse(line);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('Each BIP-329 line must be a JSON object.');
+    }
+    records.push(obj);
+  }
+  return records;
 }
 
 function shortHex(str, head = 10, tail = 8) {
@@ -97,6 +122,8 @@ export function createWalletController({ container, request, toast, copyText }) 
   let loading = false;
   let syncing = false;
   let errorBanner = '';
+  let walletIdentity = null;
+  let sendBuildSeq = 0;
 
   // Activity state
   let expandedTxid = null;
@@ -133,6 +160,7 @@ export function createWalletController({ container, request, toast, copyText }) 
   // PSBT & Backup state
   let psbtInput = '';
   let psbtInspect = null;
+  let psbtInspectedText = '';
   let psbtSignedResult = '';
   let psbtError = '';
   let revealedMnemonic = null;
@@ -140,7 +168,7 @@ export function createWalletController({ container, request, toast, copyText }) 
   let labelsImportJson = '';
 
   async function api(method, path, body = null) {
-    const options = { method, headers: {} };
+    const options = { method, headers: {}, timeoutMs: 65000 };
     if (method !== 'GET') {
       options.headers['X-Requested-With'] = 'rbitcoin-dashboard';
       if (body !== null) {
@@ -157,8 +185,28 @@ export function createWalletController({ container, request, toast, copyText }) 
     return data;
   }
 
+  function formatEditableAmount(sats, targetUnit) {
+    if (!Number.isFinite(sats) || sats <= 0) return '';
+    if (targetUnit === 'btc') return (sats / 1e8).toFixed(8).replace(/\.?0+$/, '');
+    return String(Math.round(sats));
+  }
+
+  function invalidateSendPreview() {
+    sendBuildSeq++;
+    sendState.preview = null;
+  }
+
   function setUnit(next) {
-    unit = next === 'btc' ? 'btc' : 'sats';
+    const target = next === 'btc' ? 'btc' : 'sats';
+    if (target === unit) return;
+    for (const rec of sendState.recipients) {
+      const sats = parseAmountToSats(rec.amount, unit);
+      if (sats !== null) rec.amount = formatEditableAmount(sats, target);
+    }
+    const recvSats = parseAmountToSats(receiveAmount, unit);
+    if (recvSats !== null) receiveAmount = formatEditableAmount(recvSats, target);
+    invalidateSendPreview();
+    unit = target;
     try { localStorage.setItem(UNIT_KEY, unit); } catch {}
     render();
   }
@@ -177,6 +225,20 @@ export function createWalletController({ container, request, toast, copyText }) 
     render();
     try {
       status = await api('GET', '/status');
+      const nextIdentity = status.initialized ? status.external_descriptor_public || null : null;
+      if (nextIdentity !== walletIdentity) {
+        walletIdentity = nextIdentity;
+        utxos = [];
+        transactions = [];
+        addresses = [];
+        currentReceive = null;
+        checkedCoins.clear();
+        sendState.selectedUtxos = [];
+        invalidateSendPreview();
+        rbfModal = null;
+        cpfpModal = null;
+        consolidatePreview = null;
+      }
       if (status.initialized && status.unlocked) {
         if (syncFirst) {
           syncing = true;
@@ -200,6 +262,7 @@ export function createWalletController({ container, request, toast, copyText }) 
         if (tRes.status === 'fulfilled') transactions = tRes.value;
         if (aRes.status === 'fulfilled') addresses = aRes.value;
         if (rRes.status === 'fulfilled') currentReceive = rRes.value;
+        else currentReceive = null;
         // Prune checked coins that were spent
         const liveOps = new Set(utxos.map(u => u.outpoint));
         checkedCoins = new Set([...checkedCoins].filter(op => liveOps.has(op)));
@@ -254,7 +317,7 @@ export function createWalletController({ container, request, toast, copyText }) 
     return el('div', { class: 'card wallet-setup-card' },
       el('p', { class: 'eyebrow' }, 'RECOVERY PHRASE BACKUP'),
       el('h2', {}, 'Write down your recovery phrase'),
-      el('p', { class: 'muted' }, 'These words are the only way to recover your bitcoin if this Umbrel fails. Store them offline on paper or metal — never share them.'),
+      el('p', { class: 'muted' }, 'These words are the only way to recover your bitcoin if this Umbrel fails. Store them offline on paper or metal, and never share them.'),
       el('div', { class: 'notice warning' }, 'This phrase is shown once after creation. You can reveal it later from PSBT & Backup with your encryption passphrase.'),
       el('ol', { class: 'seed-grid' },
         ...words.map((w, i) => el('li', { class: 'seed-word' },
@@ -274,6 +337,13 @@ export function createWalletController({ container, request, toast, copyText }) 
         enterBtn
       )
     );
+  }
+
+  function httpNotice() {
+    if (typeof location !== 'undefined' && location.protocol === 'http:') {
+      return el('div', { class: 'notice warning small' }, 'You are connected over HTTP on your local network. For encrypted browser transport of passphrases and seed words, open Umbrel over HTTPS.');
+    }
+    return null;
   }
 
   function renderSetup() {
@@ -323,6 +393,7 @@ export function createWalletController({ container, request, toast, copyText }) 
           }
         },
       },
+      httpNotice(),
       el('div', { class: 'form-grid' },
         el('div', { class: 'field' },
           el('label', { for: 'w-create-name' }, 'Wallet name'),
@@ -393,6 +464,7 @@ export function createWalletController({ container, request, toast, copyText }) 
           }
         },
       },
+      httpNotice(),
       el('div', { class: 'field' },
         el('label', { for: 'w-restore-mnemonic' }, '12 or 24-word BIP39 recovery phrase'),
         el('textarea', { id: 'w-restore-mnemonic', name: 'mnemonic', rows: '3', required: true, spellcheck: 'false', placeholder: 'word1 word2 word3 …' })
@@ -441,6 +513,8 @@ export function createWalletController({ container, request, toast, copyText }) 
               external_descriptor: String(fd.get('externalDescriptor') || ''),
               internal_descriptor: String(fd.get('internalDescriptor') || '') || null,
               script_type: String(fd.get('scriptType') || 'wpkh'),
+              master_fingerprint: String(fd.get('masterFingerprint') || '') || null,
+              derivation_path: String(fd.get('derivationPath') || '') || null,
             });
             toast('Watch-only wallet imported. Scanning…');
             await refreshAll({ syncFirst: true, fullScan: true });
@@ -466,12 +540,23 @@ export function createWalletController({ container, request, toast, copyText }) 
         )
       ),
       el('div', { class: 'field' },
-        el('label', { for: 'w-watch-ext' }, 'Output descriptor, multipath <0;1> descriptor, or xpub / zpub'),
+        el('label', { for: 'w-watch-ext' }, 'Output descriptor, multipath <0;1> descriptor, or xpub / zpub / ypub'),
         el('textarea', { id: 'w-watch-ext', name: 'externalDescriptor', rows: '3', required: true, spellcheck: 'false', placeholder: 'wpkh([fingerprint/84h/0h/0h]xpub…/<0;1>/*) or zpub…' })
+      ),
+      el('div', { class: 'form-grid' },
+        el('div', { class: 'field' },
+          el('label', { for: 'w-watch-fp' }, 'Optional master fingerprint (for raw xpub/zpub)'),
+          el('input', { id: 'w-watch-fp', name: 'masterFingerprint', spellcheck: 'false', maxlength: '8', placeholder: '8 hex chars, e.g. 73c5da0a' }),
+          el('p', {}, 'Required by hardware signers (Coldcard, Jade, Passport) to match PSBTs when importing a bare xpub/zpub.')
+        ),
+        el('div', { class: 'field' },
+          el('label', { for: 'w-watch-path' }, 'Optional derivation path (for raw xpub/zpub)'),
+          el('input', { id: 'w-watch-path', name: 'derivationPath', spellcheck: 'false', placeholder: "m/84'/0'/0' (defaults by key type)" })
+        )
       ),
       el('div', { class: 'field' },
         el('label', { for: 'w-watch-int' }, 'Optional change (internal) descriptor'),
-        el('input', { id: 'w-watch-int', name: 'internalDescriptor', spellcheck: 'false', placeholder: 'Auto-derived when using <0;1>, /0/*, or xpub/zpub' })
+        el('input', { id: 'w-watch-int', name: 'internalDescriptor', spellcheck: 'false', placeholder: 'Auto-derived when using <0;1>, /0/*, or xpub/zpub/ypub' })
       ),
       el('div', { class: 'form-actions' },
         el('span', { class: 'small muted' }, 'Sign transactions externally via PSBT.'),
@@ -484,7 +569,7 @@ export function createWalletController({ container, request, toast, copyText }) 
         el('div', {},
           el('p', { class: 'eyebrow' }, 'POWERED BY BDK + YOUR RBITCOIN NODE'),
           el('h2', {}, 'Set up your on-chain wallet'),
-          el('p', { class: 'muted' }, 'Full coin control, RBF fee bumping, CPFP acceleration, and PSBT hardware wallet support — talking privately to your own node.')
+          el('p', { class: 'muted' }, 'Full coin control, RBF fee bumping, CPFP acceleration, and PSBT hardware wallet support, talking privately to your own node.')
         ),
         el('span', { class: 'pill' }, netLabel)
       ),
@@ -505,7 +590,7 @@ export function createWalletController({ container, request, toast, copyText }) 
     return el('div', { class: 'card wallet-lock-card' },
       el('p', { class: 'eyebrow' }, 'WALLET LOCKED'),
       el('h2', {}, status.name || 'My Bitcoin Wallet'),
-      el('p', { class: 'muted' }, 'Keys are encrypted at rest and cleared from memory. Enter your passphrase to unlock and manage funds.'),
+      el('p', { class: 'muted' }, 'Keys are encrypted at rest and unloaded from the active session. Enter your passphrase to unlock and manage funds.'),
       el('form', {
         class: 'wallet-lock-form',
         onSubmit: async e => {
@@ -571,7 +656,7 @@ export function createWalletController({ container, request, toast, copyText }) 
                 try {
                   status = await api('POST', '/lock', {});
                   revealedMnemonic = null;
-                  toast('Wallet locked and keys cleared from memory');
+                  toast('Wallet locked');
                   render();
                 } catch (err) { toast(err.message); }
               },
@@ -627,7 +712,7 @@ export function createWalletController({ container, request, toast, copyText }) 
               el('strong', {}, formatSats(out.value, unit))
             ))
           ),
-          !preview.has_change ? el('p', { class: 'small tone-good' }, 'Exact match — no change output created.') : null
+          !preview.has_change ? el('p', { class: 'small tone-good' }, 'Exact match: no change output created.') : null
         )
       ),
       el('dl', { class: 'preview-metrics' },
@@ -799,10 +884,13 @@ export function createWalletController({ container, request, toast, copyText }) 
       cpfpModal.preview ? renderTxPreviewCard(cpfpModal.preview.preview, {
         title: 'CPFP Package Preview',
         broadcastLabel: 'Sign & broadcast CPFP child',
-        extraSummary: el('div', { class: 'cpfp-summary' },
-          el('div', {}, el('span', { class: 'small muted' }, `Parent (${cpfpModal.preview.ancestor_tx_count} tx)`), el('strong', {}, `${formatSats(cpfpModal.preview.ancestor_fee_sats, unit)} · ${cpfpModal.preview.ancestor_vsize} vB (${cpfpModal.preview.ancestor_fee_rate_sat_vb} sat/vB)`)),
-          el('div', {}, el('span', { class: 'small muted' }, 'Child tx'), el('strong', {}, `${formatSats(cpfpModal.preview.child_fee_sats, unit)} · ${cpfpModal.preview.child_vsize} vB (${cpfpModal.preview.child_fee_rate_sat_vb} sat/vB)`)),
-          el('div', { class: 'cpfp-effective' }, el('span', { class: 'small muted' }, 'Effective package rate'), el('strong', {}, `${cpfpModal.preview.effective_package_fee_rate_sat_vb} sat/vB`))
+        extraSummary: el('div', {},
+          !cpfpModal.preview.ancestor_fee_known ? el('div', { class: 'notice warning small' }, 'Some parent inputs originate outside this wallet and may have unconfirmed ancestors. Verify the effective fee rate or increase the target if needed.') : null,
+          el('div', { class: 'cpfp-summary' },
+            el('div', {}, el('span', { class: 'small muted' }, `Parent (${cpfpModal.preview.ancestor_tx_count} tx)`), el('strong', {}, `${formatSats(cpfpModal.preview.ancestor_fee_sats, unit)} · ${cpfpModal.preview.ancestor_vsize} vB (${cpfpModal.preview.ancestor_fee_rate_sat_vb} sat/vB)`)),
+            el('div', {}, el('span', { class: 'small muted' }, 'Child tx'), el('strong', {}, `${formatSats(cpfpModal.preview.child_fee_sats, unit)} · ${cpfpModal.preview.child_vsize} vB (${cpfpModal.preview.child_fee_rate_sat_vb} sat/vB)`)),
+            el('div', { class: 'cpfp-effective' }, el('span', { class: 'small muted' }, 'Effective package rate'), el('strong', {}, `${cpfpModal.preview.effective_package_fee_rate_sat_vb} sat/vB`))
+          )
         ),
         onBroadcast: async () => {
           try {
@@ -966,7 +1054,7 @@ export function createWalletController({ container, request, toast, copyText }) 
     const buildTx = async e => {
       if (e) e.preventDefault();
       sendState.error = '';
-      sendState.preview = null;
+      invalidateSendPreview();
       const rateVal = currentFeeRate();
       if (!Number.isFinite(rateVal) || rateVal < 0.1) {
         sendState.error = 'Enter a valid fee rate (at least 0.1 sat/vB).'; render(); return;
@@ -981,9 +1069,10 @@ export function createWalletController({ container, request, toast, copyText }) 
       if (!sendState.sendMax && recipients.some(r => !r.amount_sats)) {
         sendState.error = `Enter a valid amount in ${unit} for each recipient.`; render(); return;
       }
+      const mySeq = ++sendBuildSeq;
       sendState.busy = true; render();
       try {
-        sendState.preview = await api('POST', '/tx/build', {
+        const preview = await api('POST', '/tx/build', {
           recipients,
           send_max: sendState.sendMax,
           fee_rate_sat_vb: rateVal,
@@ -992,10 +1081,15 @@ export function createWalletController({ container, request, toast, copyText }) 
           enable_rbf: sendState.enableRbf,
           confirmed_only: sendState.confirmedOnly,
         });
+        if (mySeq !== sendBuildSeq) return;
+        sendState.preview = preview;
       } catch (err) {
+        if (mySeq !== sendBuildSeq) return;
         sendState.error = err.message;
       } finally {
-        sendState.busy = false; render();
+        if (mySeq === sendBuildSeq) {
+          sendState.busy = false; render();
+        }
       }
     };
 
@@ -1011,7 +1105,7 @@ export function createWalletController({ container, request, toast, copyText }) 
           onClick: () => {
             sendState.sendMax = false;
             sendState.recipients.push({ address: '', amount: '' });
-            sendState.preview = null;
+            invalidateSendPreview();
             render();
           },
         }, '+ Add recipient')
@@ -1030,14 +1124,17 @@ export function createWalletController({ container, request, toast, copyText }) 
                 const parsed = parseBip21(e.target.value);
                 if (parsed) {
                   rec.address = parsed.address;
-                  if (parsed.amountSats) rec.amount = unit === 'btc' ? String(parsed.amountSats / 1e8) : String(parsed.amountSats);
+                  if (parsed.amountSats) {
+                    sendState.sendMax = false;
+                    rec.amount = formatEditableAmount(parsed.amountSats, unit);
+                  }
                   if (parsed.label && !sendState.label) sendState.label = parsed.label;
-                  sendState.preview = null;
+                  invalidateSendPreview();
                   toast('Parsed BIP21 payment URI');
                   render();
                 } else {
                   rec.address = e.target.value;
-                  sendState.preview = null;
+                  invalidateSendPreview();
                 }
               },
             })
@@ -1051,14 +1148,14 @@ export function createWalletController({ container, request, toast, copyText }) 
               disabled: sendState.sendMax,
               value: sendState.sendMax ? 'Max spendable' : rec.amount,
               placeholder: unit === 'btc' ? '0.00100000' : '100000',
-              onInput: e => { rec.amount = e.target.value; sendState.preview = null; },
+              onInput: e => { rec.amount = e.target.value; invalidateSendPreview(); },
             })
           ),
           sendState.recipients.length > 1 ? el('button', {
             type: 'button',
             class: 'small-btn remove-recipient',
             'aria-label': `Remove recipient ${idx + 1}`,
-            onClick: () => { sendState.recipients.splice(idx, 1); sendState.preview = null; render(); },
+            onClick: () => { sendState.recipients.splice(idx, 1); invalidateSendPreview(); render(); },
           }, '×') : null
         ))
       ),
@@ -1066,7 +1163,7 @@ export function createWalletController({ container, request, toast, copyText }) 
         el('input', {
           type: 'checkbox',
           checked: sendState.sendMax,
-          onChange: e => { sendState.sendMax = e.target.checked; sendState.preview = null; render(); },
+          onChange: e => { sendState.sendMax = e.target.checked; invalidateSendPreview(); render(); },
         }),
         el('span', {}, sendState.strategy === 'manual' && sendState.selectedUtxos.length ? 'Sweep all selected coins (Send Max)' : 'Sweep all spendable unfrozen coins (Send Max)')
       ) : null,
@@ -1088,7 +1185,7 @@ export function createWalletController({ container, request, toast, copyText }) 
             onClick: () => {
               sendState.feePreset = id;
               if (id === 'custom' && !sendState.customFeeRate) sendState.customFeeRate = String(fees.normal_sat_vb);
-              sendState.preview = null;
+              invalidateSendPreview();
               render();
             },
           },
@@ -1105,7 +1202,7 @@ export function createWalletController({ container, request, toast, copyText }) 
             min: '0.1',
             step: '0.1',
             value: sendState.customFeeRate,
-            onInput: e => { sendState.customFeeRate = e.target.value; sendState.preview = null; },
+            onInput: e => { sendState.customFeeRate = e.target.value; invalidateSendPreview(); },
           })
         ) : null
       ),
@@ -1116,9 +1213,9 @@ export function createWalletController({ container, request, toast, copyText }) 
             el('label', { for: 'send-strategy' }, 'Coin selection strategy'),
             el('select', {
               id: 'send-strategy',
-              onChange: e => { sendState.strategy = e.target.value; sendState.preview = null; render(); },
+              onChange: e => { sendState.strategy = e.target.value; invalidateSendPreview(); render(); },
             },
-              el('option', { value: 'bnb', selected: sendState.strategy === 'bnb' }, 'Branch & Bound (Recommended — avoids change)'),
+              el('option', { value: 'bnb', selected: sendState.strategy === 'bnb' }, 'Branch & Bound (Recommended, avoids change)'),
               el('option', { value: 'largest_first', selected: sendState.strategy === 'largest_first' }, 'Largest First (Fewest inputs & lowest fee)'),
               el('option', { value: 'smallest_first', selected: sendState.strategy === 'smallest_first' }, 'Smallest First (Consolidates small UTXOs)'),
               el('option', { value: 'oldest_first', selected: sendState.strategy === 'oldest_first' }, 'Oldest First (FIFO)'),
@@ -1139,14 +1236,14 @@ export function createWalletController({ container, request, toast, copyText }) 
         (sendState.strategy === 'manual' || sendState.selectedUtxos.length > 0) ? el('div', { class: 'selected-coins-bar' },
           el('div', {},
             el('strong', {}, `${sendState.selectedUtxos.length} coin${sendState.selectedUtxos.length === 1 ? '' : 's'} selected`),
-            sendState.selectedUtxos.length ? el('span', { class: 'small muted' }, ` · ${formatSats(selectedTotal, unit)}`) : el('span', { class: 'small muted' }, ' — pick coins in the Coins tab')
+            sendState.selectedUtxos.length ? el('span', { class: 'small muted' }, ` · ${formatSats(selectedTotal, unit)}`) : el('span', { class: 'small muted' }, ' (pick coins in the Coins tab)')
           ),
           el('div', { class: 'wallet-actions' },
             el('button', { type: 'button', class: 'small-btn', onClick: () => { activeSubtab = 'coins'; render(); } }, 'Pick in Coins tab'),
             sendState.selectedUtxos.length ? el('button', {
               type: 'button',
               class: 'small-btn',
-              onClick: () => { sendState.selectedUtxos = []; sendState.preview = null; render(); },
+              onClick: () => { sendState.selectedUtxos = []; invalidateSendPreview(); render(); },
             }, 'Clear') : null
           )
         ) : null,
@@ -1155,15 +1252,15 @@ export function createWalletController({ container, request, toast, copyText }) 
             el('input', {
               type: 'checkbox',
               checked: sendState.enableRbf,
-              onChange: e => { sendState.enableRbf = e.target.checked; sendState.preview = null; },
+              onChange: e => { sendState.enableRbf = e.target.checked; invalidateSendPreview(); },
             }),
-            el('span', {}, 'Enable RBF (BIP 125) — allows bumping fee or cancelling if stuck')
+            el('span', {}, 'Enable RBF (BIP 125): allows bumping fee or cancelling if stuck')
           ),
           el('label', { class: 'checkbox-row' },
             el('input', {
               type: 'checkbox',
               checked: sendState.confirmedOnly,
-              onChange: e => { sendState.confirmedOnly = e.target.checked; sendState.preview = null; },
+              onChange: e => { sendState.confirmedOnly = e.target.checked; invalidateSendPreview(); },
             }),
             el('span', {}, 'Spend confirmed coins only')
           )
@@ -1470,7 +1567,7 @@ export function createWalletController({ container, request, toast, copyText }) 
                     try {
                       utxos = await api('POST', '/utxos/freeze', { outpoints: [u.outpoint], frozen: !u.frozen });
                       status = await api('GET', '/status');
-                      toast(u.frozen ? 'Coin unfrozen' : 'Coin frozen — excluded from spending');
+                      toast(u.frozen ? 'Coin unfrozen' : 'Coin frozen and excluded from spending');
                       render();
                     } catch (err) { toast(err.message); }
                   },
@@ -1487,11 +1584,12 @@ export function createWalletController({ container, request, toast, copyText }) 
   function renderPsbtAndBackup() {
     let revealPass = '';
     let deleteConfirm = '';
+    const inspectedCurrent = Boolean(psbtInspect && psbtInput.trim() && psbtInspectedText === psbtInput.trim());
 
     const psbtCard = el('div', { class: 'card wallet-form' },
       el('p', { class: 'eyebrow' }, 'PSBT WORKFLOW'),
       el('h3', {}, 'Inspect, sign, or broadcast a PSBT'),
-      el('p', { class: 'small muted' }, 'Paste a Base64 or Hex PSBT from a hardware wallet or Sparrow to inspect every input and output, sign, or broadcast directly through your rbitcoin node.'),
+      el('p', { class: 'small muted' }, 'Paste a Base64 or Hex PSBT from a hardware wallet or Sparrow. Inspect it first to verify every destination address, output amount, and fee before signing or broadcasting.'),
       psbtError ? el('div', { class: 'notice error small' }, psbtError) : null,
       el('div', { class: 'field' },
         el('label', { for: 'psbt-raw' }, 'PSBT (Base64 or Hex)'),
@@ -1501,26 +1599,38 @@ export function createWalletController({ container, request, toast, copyText }) 
           spellcheck: 'false',
           value: psbtInput,
           placeholder: 'cHNidP8BA…',
-          onInput: e => { psbtInput = e.target.value; },
+          onInput: e => {
+            psbtInput = e.target.value;
+            if (psbtInspectedText !== psbtInput.trim()) {
+              psbtInspect = null;
+              psbtInspectedText = '';
+              psbtSignedResult = '';
+            }
+          },
         })
       ),
       el('div', { class: 'wallet-actions' },
         el('button', {
           type: 'button',
+          class: inspectedCurrent ? '' : 'primary',
           onClick: async () => {
             psbtError = ''; psbtSignedResult = '';
+            const trimmed = psbtInput.trim();
             try {
-              psbtInspect = await api('POST', '/psbt/inspect', { psbt: psbtInput });
+              psbtInspect = await api('POST', '/psbt/inspect', { psbt: trimmed });
+              psbtInspectedText = trimmed;
               render();
-            } catch (err) { psbtError = err.message; psbtInspect = null; render(); }
+            } catch (err) { psbtError = err.message; psbtInspect = null; psbtInspectedText = ''; render(); }
           },
         }, 'Inspect PSBT'),
         status.can_sign ? el('button', {
           type: 'button',
+          disabled: !inspectedCurrent,
+          title: inspectedCurrent ? 'Sign this inspected PSBT' : 'Inspect the PSBT to verify recipients before signing',
           onClick: async () => {
             psbtError = '';
             try {
-              const res = await api('POST', '/psbt/sign', { psbt: psbtInput });
+              const res = await api('POST', '/psbt/sign', { psbt: psbtInspectedText });
               psbtSignedResult = res.psbt_base64;
               toast(res.finalized ? 'PSBT signed and finalized' : 'PSBT partially signed');
               render();
@@ -1529,13 +1639,15 @@ export function createWalletController({ container, request, toast, copyText }) 
         }, 'Sign PSBT') : null,
         el('button', {
           type: 'button',
-          class: 'primary',
+          class: inspectedCurrent ? 'primary' : '',
+          disabled: !inspectedCurrent,
+          title: inspectedCurrent ? 'Broadcast this inspected PSBT' : 'Inspect the PSBT to verify recipients before broadcasting',
           onClick: async () => {
             psbtError = '';
             try {
-              const res = await api('POST', '/tx/broadcast', { psbt: psbtInput });
+              const res = await api('POST', '/tx/broadcast', { psbt: psbtInspectedText });
               toast(`Broadcast complete: ${shortHex(res.txid)}`);
-              psbtInput = ''; psbtInspect = null; psbtSignedResult = '';
+              psbtInput = ''; psbtInspect = null; psbtInspectedText = ''; psbtSignedResult = '';
               activeSubtab = 'activity';
               await refreshAll();
             } catch (err) { psbtError = err.message; render(); }
@@ -1543,6 +1655,32 @@ export function createWalletController({ container, request, toast, copyText }) 
         }, status.can_sign ? 'Sign & broadcast' : 'Finalize & broadcast')
       ),
       psbtInspect ? el('div', { class: 'psbt-summary' },
+        el('div', { class: 'tx-flow-grid' },
+          el('div', { class: 'tx-flow-col' },
+            el('h4', {}, `Inputs (${psbtInspect.inputs.length})${psbtInspect.total_input_sats != null ? ` · ${formatSats(psbtInspect.total_input_sats, unit)}` : ''}`),
+            el('ul', { class: 'io-list' },
+              ...psbtInspect.inputs.map(inp => el('li', {},
+                el('div', { class: 'io-main' },
+                  el('code', {}, shortHex(inp.outpoint, 12, 8)),
+                  inp.label ? el('span', { class: 'tag' }, inp.label) : null
+                ),
+                el('strong', {}, inp.value != null ? formatSats(inp.value, unit) : 'Unknown')
+              ))
+            )
+          ),
+          el('div', { class: 'tx-flow-col' },
+            el('h4', {}, `Outputs (${psbtInspect.outputs.length}) · ${formatSats(psbtInspect.total_output_sats, unit)}`),
+            el('ul', { class: 'io-list' },
+              ...psbtInspect.outputs.map(out => el('li', {},
+                el('div', { class: 'io-main' },
+                  el('code', { class: 'mono-wrap' }, out.address || 'OP_RETURN'),
+                  out.is_change ? el('span', { class: 'tag accent' }, 'Change') : out.is_ours ? el('span', { class: 'tag good' }, 'Your wallet') : el('span', { class: 'tag warn' }, 'External recipient')
+                ),
+                el('strong', {}, formatSats(out.value, unit))
+              ))
+            )
+          )
+        ),
         el('dl', { class: 'preview-metrics' },
           el('div', {}, el('dt', {}, 'TXID'), el('dd', {}, shortHex(psbtInspect.txid))),
           el('div', {}, el('dt', {}, 'Status'), el('dd', {}, psbtInspect.is_finalized ? 'Finalized (ready to broadcast)' : 'Unsigned / partial')),
@@ -1582,22 +1720,22 @@ export function createWalletController({ container, request, toast, copyText }) 
           onClick: async () => {
             try {
               const records = await api('GET', '/labels');
-              labelsExportJson = JSON.stringify(records, null, 2);
-              copyText(labelsExportJson, `Exported ${records.length} BIP-329 label(s)`);
+              labelsExportJson = formatBip329Jsonl(records);
+              copyText(labelsExportJson, `Exported ${records.length} BIP-329 label(s) as JSONL`);
               render();
             } catch (err) { toast(err.message); }
           },
-        }, 'Export BIP-329 labels')
+        }, 'Export BIP-329 labels (.jsonl)')
       ),
       labelsExportJson ? el('textarea', { rows: '4', readOnly: true, spellcheck: 'false', value: labelsExportJson }) : null,
       el('div', { class: 'field' },
-        el('label', { for: 'labels-import' }, 'Import BIP-329 labels (JSON array)'),
+        el('label', { for: 'labels-import' }, 'Import BIP-329 labels (JSON Lines or JSON array)'),
         el('textarea', {
           id: 'labels-import',
-          rows: '2',
+          rows: '3',
           spellcheck: 'false',
           value: labelsImportJson,
-          placeholder: '[{"type":"tx","ref":"...","label":"Savings"}]',
+          placeholder: '{"type":"tx","ref":"...","label":"Savings"}\n{"type":"addr","ref":"...","label":"Deposit"}',
           onInput: e => { labelsImportJson = e.target.value; },
         })
       ),
@@ -1606,7 +1744,7 @@ export function createWalletController({ container, request, toast, copyText }) 
           type: 'button',
           onClick: async () => {
             try {
-              const records = JSON.parse(labelsImportJson);
+              const records = parseBip329Input(labelsImportJson);
               const res = await api('POST', '/labels/import', { records });
               labelsImportJson = '';
               toast(`Imported ${res.imported} label(s)`);
@@ -1620,6 +1758,7 @@ export function createWalletController({ container, request, toast, copyText }) 
     const revealCard = status.mode === 'hot' ? el('div', { class: 'card wallet-form' },
       el('p', { class: 'eyebrow' }, 'SEED BACKUP'),
       el('h3', {}, 'Reveal recovery phrase'),
+      httpNotice(),
       revealedMnemonic
         ? el('div', {},
             el('ol', { class: 'seed-grid' },
