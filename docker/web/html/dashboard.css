@@ -1115,11 +1115,13 @@ textarea {
   font-size:11px;
   min-width:22px;
 }
-.checkbox-row {
+.checkbox-row,.field label.checkbox-row {
   display:inline-flex;
   align-items:center;
   gap:9px;
   font-size:12px;
+  font-weight:400;
+  margin-bottom:0;
   cursor:pointer;
 }
 .checkbox-row input[type=checkbox] {
