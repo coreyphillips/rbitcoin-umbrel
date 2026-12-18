@@ -36,6 +36,22 @@ server {
         add_header Cache-Control no-store;
     }
 
+    # Optional built-in BDK on-chain wallet API. Gated by settings.py's
+    # SourceGuard, CSRF/Origin checks, and walletEnabled setting.
+    location /api/wallet/ {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $wallet_upstream http://${SETTINGS_HOST}:9333;
+        rewrite ^/api/wallet/(.*)$ /wallet/$1 break;
+        proxy_pass $wallet_upstream;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Dashboard-Client $remote_addr;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 65s;
+        client_max_body_size 256k;
+        limit_except GET POST PUT DELETE { deny all; }
+        add_header Cache-Control no-store;
+    }
+
     # What the page needs from the environment, as JSON, so index.html is
     # one static file that works the same in the smoke test.
     location = /config.json {

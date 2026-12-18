@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseMetrics, snapshot, rate, chainProgress, syncPace, chartPaths, displaySettings } from '../web/html/model.mjs';
+import { formatSats, parseAmountToSats, parseBip21, buildBip21 } from '../web/html/wallet.mjs';
+import { qrMatrix, qrSvg } from '../web/html/qr.mjs';
 
 test('Prometheus parser handles labels, zero, missing and invalid numbers', () => {
   const get = parseMetrics('# HELP hello\nrbitcoin_blocks 0\nrbitcoin_connections{direction="out"} 16\nrbitcoin_connections{direction="in"} 0\nprocess_resident_memory_bytes 2.5e6\nbad NaN\ninfinite +Inf\n');
@@ -64,4 +66,36 @@ test('charts use actual elapsed time and break paths across missing observations
 test('invalid stored preferences fall back to supported defaults', () => {
   assert.deepEqual(displaySettings({ theme: 'unrecognized', interval: 0, window: Infinity }), { theme: 'system', interval: 5, window: 15 });
   assert.deepEqual(displaySettings({ theme: 'dark', interval: 30, window: 60 }), { theme: 'dark', interval: 30, window: 60 });
+});
+
+test('wallet amount formatting and BIP21 URI parsing round-trip cleanly', () => {
+  assert.equal(formatSats(150000, 'sats'), '150,000 sats');
+  assert.equal(formatSats(150000, 'btc'), '0.0015 BTC');
+  assert.equal(formatSats(-2500, 'sats', { signed: true }), '−2,500 sats');
+  assert.equal(parseAmountToSats('0.0015', 'btc'), 150000);
+  assert.equal(parseAmountToSats('42,000', 'sats'), 42000);
+  assert.equal(parseAmountToSats('-5', 'sats'), null);
+
+  const uri = buildBip21('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx', 250000, 'Coffee');
+  assert.equal(uri, 'bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.0025&label=Coffee');
+  assert.deepEqual(parseBip21(uri), {
+    address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx',
+    amountSats: 250000,
+    label: 'Coffee',
+  });
+  assert.equal(parseBip21('bc1qplainaddress'), null);
+});
+
+test('QR generator builds valid square matrices and SVG for Bech32 and BIP21 URIs', () => {
+  const m = qrMatrix('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx');
+  assert.equal(m.length, m[0].length);
+  assert.ok(m.length >= 29);
+  // Top-left finder pattern dark border check
+  for (let i = 0; i < 7; i++) {
+    assert.equal(m[0][i], 1);
+    assert.equal(m[6][i], 1);
+  }
+  const svg = qrSvg('bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.12345678&label=Umbrel+Wallet');
+  assert.match(svg, /^<svg[^>]+viewBox="0 0 \d+ \d+"/);
+  assert.match(svg, /<path d="M/);
 });

@@ -1,4 +1,5 @@
 import { snapshot, rate, chainProgress, syncPace, chartPaths, displayDefaults, displaySettings } from './model.mjs';
+import { createWalletController } from './wallet.mjs';
 
 const $ = id => document.getElementById(id);
 const set = (id, value) => { $(id).textContent = value; };
@@ -196,12 +197,34 @@ async function poll() {
   }
 }
 
+const NODE_KEYS = ['maxOutbound', 'maxInbound', 'mempoolSize', 'logLevel'];
+async function copyText(text, successMsg = 'Copied to clipboard') {
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+    else {
+      const area = document.createElement('textarea');
+      area.value = text; area.style.position = 'fixed'; area.style.opacity = '0';
+      document.body.append(area); area.focus(); area.select();
+      const ok = document.execCommand('copy'); area.remove();
+      if (!ok) throw new Error('clipboard');
+    }
+    toast(successMsg);
+  } catch { toast('Could not copy automatically. Copy the text manually.'); }
+}
+const wallet = createWalletController({ container: $('wallet-root'), request, toast, copyText });
 function nodeValues() {
   const data = new FormData($('node-settings'));
-  return { maxOutbound: Number(data.get('maxOutbound')), maxInbound: Number(data.get('maxInbound')), mempoolSize: Number(data.get('mempoolSize')), logLevel: data.get('logLevel') };
+  return {
+    maxOutbound: Number(data.get('maxOutbound')),
+    maxInbound: Number(data.get('maxInbound')),
+    mempoolSize: Number(data.get('mempoolSize')),
+    logLevel: data.get('logLevel'),
+    walletEnabled: Boolean(settings?.saved?.walletEnabled),
+  };
 }
 function updateDirty() {
-  dirty = settings && Object.keys(settings.saved).some(key => nodeValues()[key] !== settings.saved[key]);
+  const current = nodeValues();
+  dirty = settings && NODE_KEYS.some(key => current[key] !== settings.saved[key]);
   $('save-node').disabled = !dirty || saving;
   set('dirty-state', dirty ? 'Unsaved changes' : 'No unsaved changes');
 }
@@ -209,12 +232,23 @@ function message(text, error = false) {
   $('settings-message').hidden = !text; set('settings-message', text);
   $('settings-message').className = `notice${error ? ' error' : ''}`;
 }
+function walletSettingMessage(text, error = false) {
+  $('wallet-setting-message').hidden = !text; set('wallet-setting-message', text);
+  $('wallet-setting-message').className = `notice small${error ? ' error' : ''}`;
+}
 function fillSettings(data) {
   settings = data;
-  for (const [key, value] of Object.entries(data.saved)) {
-    $('node-settings').elements.namedItem(key).value = value;
+  for (const key of NODE_KEYS) {
+    $('node-settings').elements.namedItem(key).value = data.saved[key];
     set(`active-${key}`, data.lastLaunched ? `At last node launch: ${data.lastLaunched[key]}` : 'Not yet recorded at node launch');
   }
+  const walletOn = Boolean(data.saved.walletEnabled);
+  $('wallet-enabled').checked = walletOn;
+  $('wallet-enabled').disabled = false;
+  $('nav-wallet').hidden = !walletOn;
+  $('open-wallet-link').hidden = !walletOn;
+  set('wallet-setting-state', walletOn ? 'Enabled' : 'Disabled');
+  wallet.setEnabled(walletOn);
   $('node-fields').disabled = false;
   $('settings-dot').hidden = !data.restartRequired;
   set('settings-state', data.restartRequired ? 'Restart needed' : 'Saved');
@@ -224,7 +258,7 @@ function fillSettings(data) {
 async function loadSettings() {
   if (saving || loadingSettings) return;
   loadingSettings = true; $('reload-settings').disabled = true;
-  $('node-fields').disabled = true;
+  $('node-fields').disabled = true; $('wallet-enabled').disabled = true;
   try {
     const response = await request('/api/settings');
     if (!response.ok) {
@@ -233,25 +267,49 @@ async function loadSettings() {
     }
     fillSettings(JSON.parse(response.text));
   } catch (error) { message(error.message, true); if (!settings) set('settings-state', 'Unavailable'); }
-  finally { loadingSettings = false; $('reload-settings').disabled = false; $('node-fields').disabled = !settings; }
+  finally { loadingSettings = false; $('reload-settings').disabled = false; $('node-fields').disabled = !settings; $('wallet-enabled').disabled = !settings; }
 }
+$('wallet-enabled').addEventListener('change', async () => {
+  if (!settings || saving) return;
+  const desired = $('wallet-enabled').checked;
+  saving = true; $('wallet-enabled').disabled = true; $('node-fields').disabled = true;
+  walletSettingMessage('');
+  try {
+    const nextSettings = { ...settings.saved, walletEnabled: desired };
+    const response = await request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rbitcoin-dashboard' },
+      body: JSON.stringify({ settings: nextSettings, revision: settings.revision }),
+    });
+    let data; try { data = JSON.parse(response.text); } catch { throw new Error('The settings service did not respond. Try again.'); }
+    if (!response.ok) throw new Error(data.error || 'Wallet setting could not be saved.');
+    fillSettings(data);
+    walletSettingMessage(desired ? 'Built-in on-chain wallet is enabled. Open the Wallet tab to get started.' : 'Built-in on-chain wallet is disabled. Your encrypted wallet files remain stored safely.');
+    toast(desired ? 'Built-in wallet enabled' : 'Built-in wallet disabled');
+  } catch (error) {
+    $('wallet-enabled').checked = !desired;
+    walletSettingMessage(error.message, true);
+  } finally {
+    saving = false; $('wallet-enabled').disabled = !settings; $('node-fields').disabled = !settings; updateDirty();
+  }
+});
 $('node-settings').addEventListener('input', updateDirty);
 $('node-settings').addEventListener('change', updateDirty);
 $('node-settings').addEventListener('submit', async event => {
   event.preventDefault(); if (!settings || saving || !$('node-settings').reportValidity()) return;
   const values = nodeValues(); saving = true;
-  $('node-fields').disabled = true; $('reload-settings').disabled = true; set('save-node', 'Saving...');
+  $('node-fields').disabled = true; $('wallet-enabled').disabled = true; $('reload-settings').disabled = true; set('save-node', 'Saving...');
   try {
     const response = await request('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rbitcoin-dashboard' }, body: JSON.stringify({ settings: values, revision: settings.revision }) });
     let data; try { data = JSON.parse(response.text); } catch { throw new Error('The settings service did not respond. Your edits are still here. Try again.'); }
     if (!response.ok) throw new Error(data.error || 'Settings could not be saved.');
     fillSettings(data); toast(data.restartRequired ? 'Settings saved. Restart the app in Umbrel to apply.' : 'Settings saved.');
   } catch (error) { message(error.message, true); }
-  finally { saving = false; $('node-fields').disabled = false; $('reload-settings').disabled = false; set('save-node', 'Save changes'); updateDirty(); }
+  finally { saving = false; $('node-fields').disabled = false; $('wallet-enabled').disabled = false; $('reload-settings').disabled = false; set('save-node', 'Save changes'); updateDirty(); }
 });
 $('restore-node').addEventListener('click', () => {
   if (!settings) return;
-  for (const [key, value] of Object.entries(settings.defaults)) $('node-settings').elements.namedItem(key).value = value;
+  for (const key of NODE_KEYS) $('node-settings').elements.namedItem(key).value = settings.defaults[key];
   updateDirty(); message('Default values are ready to review. Choose Save changes to keep them.');
 });
 $('reload-settings').addEventListener('click', () => {
@@ -260,12 +318,13 @@ $('reload-settings').addEventListener('click', () => {
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 function navigate() {
-  const page = ['overview', 'connections', 'settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+  const page = ['overview', 'wallet', 'connections', 'settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
   for (const section of document.querySelectorAll('.page')) section.hidden = section.id !== page;
   for (const link of document.querySelectorAll('.navigation>a')) {
     if (link.hash === `#${page}`) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
   if (page === 'settings' && !dirty) loadSettings();
+  if (page === 'wallet') wallet.onEnter();
 }
 window.addEventListener('hashchange', navigate);
 for (const [id, key] of [['theme', 'theme'], ['refresh-interval', 'interval'], ['history-window', 'window'], ['settings-window', 'window']]) {

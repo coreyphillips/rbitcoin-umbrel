@@ -95,6 +95,27 @@ RUN set -eu; \
     sha256sum /build/rbitcoin-node; \
     echo "$sum  /build/rbitcoin-node" | sha256sum -c -
 
+# ---- wallet-build: compile optional BDK on-chain wallet service ----
+# Built natively for the target platform as a static musl binary, separate from
+# the upstream rbitcoin-node build stage so node checksums remain unchanged.
+FROM ${RUST_IMAGE} AS wallet-build
+ARG TARGETARCH
+WORKDIR /wallet-build
+COPY docker/wallet/Cargo.toml docker/wallet/Cargo.lock ./
+COPY docker/wallet/src ./src
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-musl ;; \
+      arm64) target=aarch64-unknown-linux-musl ;; \
+      *) echo "rbitcoin-wallet is built for amd64 and arm64, not $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    flags="CARGO_TARGET_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"; \
+    export "$flags=-C debuginfo=0 -C strip=symbols -C target-feature=+crt-static"; \
+    RUSTUP_TOOLCHAIN="$RUST_VERSION" \
+    RUSTUP_AUTO_INSTALL=0 \
+      cargo build --release --locked --target "$target"; \
+    cp "target/$target/release/rbitcoin-wallet" /wallet-build/rbitcoin-wallet
+
 # ---- runtime ----
 FROM ${ALPINE_IMAGE}
 ARG RBITCOIN_VERSION
@@ -102,10 +123,12 @@ ARG APP_VERSION=dev
 ENV RBITCOIN_VERSION=${RBITCOIN_VERSION} APP_VERSION=${APP_VERSION}
 # su-exec drops to uid 1000 after the entrypoint has made the data directory
 # writable.
-# Python serves the allowlisted settings API in a separate container and
-# validates saved defaults before execing the static node binary.
+# Python serves the allowlisted settings API in a separate container, supervises
+# the optional localhost-only BDK wallet binary when enabled, and validates saved
+# defaults before execing the static node binary.
 RUN apk add --no-cache su-exec python3
 COPY --from=build /build/rbitcoin-node /usr/local/bin/rbitcoin-node
+COPY --from=wallet-build /wallet-build/rbitcoin-wallet /usr/local/bin/rbitcoin-wallet
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/settings.py /usr/local/lib/rbitcoin/settings.py
 # The status page (nginx template and HTML) travels in this image, not in
