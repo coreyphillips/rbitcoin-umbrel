@@ -32,7 +32,23 @@ class SettingsTest(unittest.TestCase):
         args = reopened.launch_args(['--network', 'regtest'])
         self.assertEqual(args[:6], ['--max-outbound', '8', '--max-inbound', '125', '--mempool-size-mb', '500'])
         self.assertFalse(reopened.snapshot()['restartRequired'])
-        self.assertEqual(reopened.snapshot()['lastLaunched'], values)
+        self.assertEqual(reopened.snapshot()['lastLaunched'], module.node_only(values))
+
+    def test_legacy_four_key_settings_upgrades_with_wallet_disabled(self):
+        legacy = {'maxOutbound': 12, 'maxInbound': 100, 'mempoolSize': 250, 'logLevel': 'warn'}
+        (Path(self.directory.name) / 'settings.json').write_text(json.dumps(legacy))
+        loaded = self.settings.saved()
+        self.assertEqual(loaded, {**legacy, 'walletEnabled': False})
+
+    def test_toggling_wallet_does_not_require_node_restart(self):
+        self.settings.launch_args(['--network', 'regtest'])
+        initial = self.settings.snapshot()
+        self.assertFalse(initial['restartRequired'])
+        toggled = self.settings.save({**initial['saved'], 'walletEnabled': True}, initial['revision'])
+        self.assertTrue(toggled['saved']['walletEnabled'])
+        self.assertFalse(toggled['restartRequired'])
+        args = self.settings.launch_args(['--network', 'regtest'])
+        self.assertNotIn('--wallet-enabled', args)
 
     def test_stale_revision_cannot_overwrite_another_window(self):
         revision = self.settings.snapshot()['revision']
@@ -47,7 +63,8 @@ class SettingsTest(unittest.TestCase):
         for key, value in [('maxOutbound', 0), ('maxOutbound', 129), ('maxInbound', -1),
                            ('maxInbound', 1001), ('mempoolSize', 0), ('mempoolSize', 16385),
                            ('maxOutbound', True), ('maxOutbound', 2.5), ('maxOutbound', '16'),
-                           ('logLevel', 'info; touch /tmp/unwanted'), ('logLevel', None)]:
+                           ('logLevel', 'info; touch /tmp/unwanted'), ('logLevel', None),
+                           ('walletEnabled', 1), ('walletEnabled', 'true'), ('walletEnabled', None)]:
             cases.append({**module.DEFAULTS, key: value})
         for invalid in cases:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -133,6 +150,79 @@ class SettingsTest(unittest.TestCase):
         self.assertTrue(guard.allows('10.21.0.2', '10.21.0.1'))
         self.assertFalse(guard.allows('10.21.0.2', '10.21.0.3'))
         self.assertFalse(guard.allows('10.21.0.3', '10.21.0.1'))
+
+    def test_wallet_proxy_gating_csrf_and_lifecycle(self):
+        class FakeWalletManager:
+            def __init__(self):
+                self.running = False
+                self.calls = []
+
+            def ensure_running(self):
+                self.running = True
+
+            def stop(self):
+                self.running = False
+
+            def proxy(self, method, target_path, body=b'', content_type=None, check_enabled=None):
+                if check_enabled is not None and not check_enabled():
+                    raise PermissionError('Built-in on-chain wallet is disabled. Enable it in Settings.')
+                self.ensure_running()
+                self.calls.append((method, target_path, body, content_type))
+                return 200, json.dumps({'ok': True, 'path': target_path}).encode(), 'application/json'
+
+        fake = FakeWalletManager()
+        server = HTTPServer(('127.0.0.1', 0), module.handler_for(self.settings, wallet_manager=fake))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        host = f'127.0.0.1:{server.server_port}'
+        headers = {'Origin': f'http://{host}', 'X-Requested-With': 'rbitcoin-dashboard', 'Content-Type': 'application/json'}
+
+        def request(method, path, body=None, hdrs=None):
+            conn = http.client.HTTPConnection(host, timeout=2)
+            conn.request(method, path, body, hdrs or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            return resp.status, json.loads(data)
+
+        # Disabled by default -> 403 on wallet endpoints
+        status, body = request('GET', '/wallet/status')
+        self.assertEqual(status, 403)
+        self.assertIn('disabled', body['error'].lower())
+        self.assertFalse(fake.running)
+
+        # Enable wallet via PUT /settings
+        _, initial = request('GET', '/settings')
+        payload = json.dumps({'settings': {**initial['saved'], 'walletEnabled': True}, 'revision': initial['revision']})
+        status, updated = request('PUT', '/settings', payload, headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(fake.running)
+
+        # GET /wallet/status now proxies cleanly
+        status, body = request('GET', '/wallet/status')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['path'], '/status')
+
+        # POST /wallet/sync requires CSRF headers
+        self.assertEqual(request('POST', '/wallet/sync', '{}')[0], 403)
+        status, body = request('POST', '/wallet/sync', '{"full_scan": false}', headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['path'], '/sync')
+
+        # Disable wallet -> stops manager and blocks wallet endpoints again
+        payload2 = json.dumps({'settings': {**updated['saved'], 'walletEnabled': False}, 'revision': updated['revision']})
+        status, _ = request('PUT', '/settings', payload2, headers)
+        self.assertEqual(status, 200)
+        self.assertFalse(fake.running)
+        self.assertEqual(request('GET', '/wallet/status')[0], 403)
+
+    def test_wallet_manager_refuses_start_if_disabled_before_launch(self):
+        wm = module.WalletManager(self.directory.name, binary='/nonexistent-wallet-bin')
+        with self.assertRaises(PermissionError):
+            wm.ensure_running(check_enabled=lambda: False)
+        self.assertIsNone(wm._proc)
 
 
 if __name__ == '__main__':

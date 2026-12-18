@@ -16,7 +16,7 @@
     <div class="header-meta"><span class="pill">Mainnet</span><span class="umbrel-label">on Umbrel <span class="umbrel-dot" aria-hidden="true"></span></span></div>
   </header>
   <nav class="navigation" aria-label="Dashboard">
-    <a href="#overview" aria-current="page">Overview</a><a href="#connections">Connect a wallet</a><a href="#settings">Settings <span id="settings-dot" hidden aria-label="Restart needed">•</span></a>
+    <a href="#overview" aria-current="page">Overview</a><a href="#wallet" id="nav-wallet" hidden>Wallet</a><a href="#connections">Connect a wallet</a><a href="#settings">Settings <span id="settings-dot" hidden aria-label="Restart needed">•</span></a>
     <span class="refresh-meta"><span id="freshness">Connecting...</span><button class="icon-button" id="refresh" aria-label="Refresh node status" title="Refresh node status">↻</button></span>
   </nav>
   <main id="content">
@@ -45,6 +45,11 @@
       <div class="bottom-note"><span class="small muted">Your node validates the chain and serves wallets through Electrum.</span><a class="text-link" href="#connections">Connect a wallet <span aria-hidden="true">↗</span></a></div>
     </section>
 
+    <section id="wallet" class="page" aria-labelledby="wallet-title" hidden>
+      <div class="page-heading"><div><p class="eyebrow">YOUR KEYS. YOUR NODE.</p><h1 id="wallet-title">On-chain wallet.</h1><p class="muted">BDK-powered coin control, RBF fee bumping, CPFP acceleration, and PSBT workflows backed by your own rbitcoin node.</p></div></div>
+      <div id="wallet-root"></div>
+    </section>
+
     <section id="connections" class="page" aria-labelledby="connections-title" hidden>
       <div class="page-heading"><div><p class="eyebrow">YOUR NODE. YOUR WALLETS.</p><h1 id="connections-title">Make the connection.</h1><p class="muted">Use your own Electrum server in Beignet, Sparrow, Electrum, or BlueWallet.</p></div></div>
       <div class="notice" id="wallet-readiness">Checking whether wallets can connect.</div>
@@ -68,6 +73,7 @@
         </div><div class="form-actions"><button type="button" id="restore-node">Restore defaults</button><div><span id="dirty-state" class="small muted">No unsaved changes</span><button class="primary" id="save-node" type="submit" disabled>Save changes</button></div></div></fieldset>
         <button id="reload-settings" class="text-button" type="button">Reload saved settings</button>
       </form></div>
+      <div class="settings-layout"><div><h2>Built-in wallet</h2><p class="muted small">Optional BDK on-chain wallet connected to your node's Electrum server. Applies immediately without restarting the node.</p></div><div class="card"><div class="section-heading"><h3>On-chain wallet (BDK)</h3><span class="pill" id="wallet-setting-state">Disabled</span></div><div id="wallet-setting-message" class="notice small" role="status" hidden></div><label class="toggle-field" for="wallet-enabled"><input id="wallet-enabled" type="checkbox" disabled><span class="toggle-track" aria-hidden="true"></span><span class="toggle-copy"><strong>Enable built-in on-chain wallet</strong><span class="small muted">Coin control, UTXO freezing, RBF fee bumping, CPFP acceleration, and watch-only PSBT support. Encrypted at rest when using a hot seed.</span></span></label><div class="form-actions"><span class="small muted">Disabled by default. Turning it off stops the wallet service and keeps your encrypted data intact.</span><a class="text-link" id="open-wallet-link" href="#wallet" hidden>Open Wallet <span aria-hidden="true">→</span></a></div></div></div>
       <div class="settings-layout"><div><h2>Dashboard preferences</h2><p class="muted small">Saved in this browser. Changes apply immediately.</p></div><div class="card"><div class="form-grid">
         <div class="field"><label for="theme">Appearance</label><select id="theme"><option value="system">Match device</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
         <div class="field"><label for="refresh-interval">Refresh every</label><select id="refresh-interval"><option value="5">5 seconds</option><option value="10">10 seconds</option><option value="30">30 seconds</option></select></div>

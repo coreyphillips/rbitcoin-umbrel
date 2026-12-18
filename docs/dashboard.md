@@ -1,10 +1,11 @@
 # rbitcoin dashboard and saved defaults
 
-The rbitcoin app includes a responsive dashboard with three views:
+The rbitcoin app includes a responsive dashboard with three default views and an optional fourth view:
 
 - **Overview:** sync or indexing progress, block height history, measured download traffic, peer transports, mempool capacity, minimum fee rate, uptime, and process memory.
+- **Wallet (opt-in):** built-in BDK on-chain Bitcoin wallet connected directly to your node's Electrum server, with coin selection strategies, UTXO freezing, RBF fee bumping/cancellation, CPFP acceleration, BIP-329 labels, and watch-only PSBT support.
 - **Connect a wallet:** separate home-network and internal addresses, copy controls, connection readiness, and setup instructions.
-- **Settings:** persistent node defaults, the values used at the last node launch, pending restart status, and browser display preferences.
+- **Settings:** persistent node defaults, the values used at the last node launch, pending restart status, the built-in wallet toggle, and browser display preferences.
 
 The dashboard and settings service ship in app version 0.8.99-2. Both app services use the same published image digest; the upstream node binary is unchanged from 0.8.99-1.
 
@@ -24,8 +25,16 @@ Mempool capacity is measured in transaction weight units. Upstream's `--mempool-
 | Inbound peer limit | 200 | 0 to 1000 | `--max-inbound` |
 | Mempool capacity | 300 million WU | 1 to 16384 million WU | `--mempool-size-mb` |
 | Log detail | info | error, warn, info, debug, trace, off | `--log-level` |
+| Built-in on-chain wallet | off (`false`) | `true`, `false` | Runs `rbitcoin-wallet` (no node restart required) |
 
 These are deliberate dashboard bounds, not a claim that all values are suitable for every machine. Defaults match the pinned upstream node. Network, data paths, listeners, validation policy, and indexing flags remain operator-managed in compose.
+
+### Built-in on-chain wallet (BDK)
+
+When **Enable built-in on-chain wallet** is turned on in Settings, the settings service starts the localhost-only `rbitcoin-wallet` binary (`127.0.0.1:9334`) powered by `bdk_wallet` and `bdk_electrum` talking directly to `rbitcoin-node` over Electrum. Toggling the wallet takes effect immediately without restarting the node. When disabled, the wallet process is stopped, memory is cleared, and `/api/wallet/*` returns HTTP 403.
+
+- **Security:** Every `/api/wallet/*` request passes through the same `SourceGuard` and same-origin/CSRF checks as `/api/settings`. Hot wallet seeds and private descriptors are encrypted at rest in `${APP_DATA_DIR}/settings/wallet/secrets.enc.json` using Argon2id + ChaCha20-Poly1305 (`0600` permissions). Locking unloads the active wallet session and requires your passphrase before signing or deleting the wallet; disabling the wallet stops the `rbitcoin-wallet` process. Watch-only mode imports public descriptors or `xpub`/`zpub`/`ypub` keys (with optional master fingerprint and derivation path) so private keys never touch the Umbrel.
+- **Coin control & fee management:** Supports Native SegWit (BIP84) and Taproot (BIP86), Branch & Bound / Largest First / Smallest First / Oldest First / Manual coin selection, UTXO freezing (BDK locked outpoints), multi-recipient batching, UTXO consolidation, BIP 125 RBF fee bumping and cancel-to-self, CPFP package fee calculation, BIP-329 JSON Lines label export/import, and PSBT inspection, signing, and broadcasting.
 
 `settings.json` and `launched.json` live in `${APP_DATA_DIR}/settings`, outside the chain data and the replaceable web assets. The settings service runs as uid 1000 and atomically saves validated JSON with a revision check. Conflicting edits from another browser return HTTP 409. Restoring defaults fills a draft for review; the user still chooses Save changes.
 

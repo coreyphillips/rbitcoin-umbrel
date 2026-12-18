@@ -29,7 +29,7 @@ docker run -d ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} --name "$name-node
   "$image" --datadir /data --network regtest --no-seeds --sh-index \
   --electrum-listen 0.0.0.0:50001 --health-listen 0.0.0.0:9332 --metrics >/dev/null
 docker run -d ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} --name "$name-settings" --network "$name" \
-  -e WEB_HOST="$name-web" -e APP_PROXY_HOSTS="$name-proxy" \
+  -e WEB_HOST="$name-web" -e APP_PROXY_HOSTS="$name-proxy" -e NODE_HOST="$name-node" \
   -v "$name-settings:/settings" "$image" settings-server >/dev/null
 docker run -d --name "$name-web" --network "$name" -p 127.0.0.1::80 \
   -e LAN_HOST=umbrel.local -e PUBLIC_PORT=50011 -e APP_VERSION=dashboard-test \
@@ -75,8 +75,9 @@ import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 settings = json.loads((path / 'settings.json').read_text())
 assert settings['saved']['maxOutbound'] == 16
+assert settings['saved']['walletEnabled'] is False
 assert settings['restartRequired'] is False
-assert settings['lastLaunched'] == settings['saved']
+assert settings['lastLaunched'] == {k: settings['saved'][k] for k in ('maxOutbound', 'maxInbound', 'mempoolSize', 'logLevel')}
 settings['saved'].update(maxOutbound=8, mempoolSize=400, logLevel='warn')
 (path / 'request.json').write_text(json.dumps({'settings': settings['saved'], 'revision': settings['revision']}))
 PY
@@ -120,8 +121,79 @@ import json, sys
 settings = json.load(open(sys.argv[1]))
 assert settings['restartRequired'] is False
 assert settings['saved']['maxOutbound'] == 8
-assert settings['saved'] == settings['lastLaunched']
+assert settings['lastLaunched'] == {k: settings['saved'][k] for k in ('maxOutbound', 'maxInbound', 'mempoolSize', 'logLevel')}
 PY
+# Built-in BDK wallet is disabled by default (403) until toggled on in Settings.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$origin/api/wallet/status")
+[ "$code" = 403 ]
+python3 - "$work" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+applied = json.loads((path / 'applied.json').read_text())
+applied['saved']['walletEnabled'] = True
+(path / 'wallet-on.json').write_text(json.dumps({'settings': applied['saved'], 'revision': applied['revision']}))
+PY
+curl -fsS -X PUT -H 'Content-Type: application/json' -H "Origin: $origin" \
+  -H 'X-Requested-With: rbitcoin-dashboard' --data-binary "@$work/wallet-on.json" \
+  "$origin/api/settings" > "$work/wallet-enabled.json"
+python3 - "$work/wallet-enabled.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['saved']['walletEnabled'] is True
+assert s['restartRequired'] is False
+PY
+# Wait briefly for Electrum on regtest, then verify real BDK wallet creation & sync.
+curl -fsS "$origin/api/wallet/status" > "$work/wallet-status.json"
+curl -fsS -X POST -H 'Content-Type: application/json' -H "Origin: $origin" \
+  -H 'X-Requested-With: rbitcoin-dashboard' \
+  -d '{"name":"Smoke Wallet","word_count":12,"script_type":"wpkh","passphrase":"smoke-test-passphrase","network":"regtest"}' \
+  "$origin/api/wallet/create" > "$work/wallet-created.json"
+python3 - "$work/wallet-created.json" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+assert len(res['mnemonic'].split()) == 12
+assert res['status']['initialized'] is True
+assert res['status']['unlocked'] is True
+assert res['status']['network'] == 'regtest'
+PY
+for i in $(seq 1 30); do
+  if curl -fsS -X POST -H 'Content-Type: application/json' -H "Origin: $origin" \
+    -H 'X-Requested-With: rbitcoin-dashboard' -d '{"full_scan":true}' \
+    "$origin/api/wallet/sync" > "$work/wallet-sync.json" 2>/dev/null; then break; fi
+  sleep 1
+done
+python3 - "$work/wallet-sync.json" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+assert res['full_scan'] is True
+assert 'balance' in res
+PY
+curl -fsS -X POST -H 'Content-Type: application/json' -H "Origin: $origin" \
+  -H 'X-Requested-With: rbitcoin-dashboard' -d '{}' \
+  "$origin/api/wallet/addresses/new" > "$work/wallet-addr.json"
+grep -q '"bcrt1q' "$work/wallet-addr.json"
+# Unrelated containers still cannot reach /api/wallet/* directly.
+docker exec "$name-node" python3 -c '
+import sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1])
+    raise SystemExit("unexpected wallet access outside the app proxy")
+except urllib.error.HTTPError as error:
+    assert error.code == 403
+' "http://$name-web/api/wallet/status"
+# Turning the wallet back off stops the wallet daemon and blocks /api/wallet/*.
+python3 - "$work" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+enabled = json.loads((path / 'wallet-enabled.json').read_text())
+enabled['saved']['walletEnabled'] = False
+(path / 'wallet-off.json').write_text(json.dumps({'settings': enabled['saved'], 'revision': enabled['revision']}))
+PY
+curl -fsS -X PUT -H 'Content-Type: application/json' -H "Origin: $origin" \
+  -H 'X-Requested-With: rbitcoin-dashboard' --data-binary "@$work/wallet-off.json" \
+  "$origin/api/settings" >/dev/null
+code=$(curl -s -o /dev/null -w '%{http_code}' "$origin/api/wallet/status")
+[ "$code" = 403 ]
 # Recreating the settings service must not lose persisted preferences.
 docker restart "$name-settings" >/dev/null
 for i in $(seq 1 15); do curl -fsS "$origin/api/settings" > "$work/reloaded.json" 2>/dev/null && break; sleep 1; done
