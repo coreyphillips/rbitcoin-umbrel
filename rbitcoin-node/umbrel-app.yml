@@ -4,7 +4,7 @@ name: rbitcoin
 tagline: A Rust Bitcoin full node that serves Electrum to your wallets
 icon: https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/icon.svg
 category: bitcoin
-version: "0.10.99-1"
+version: "0.10.99-2"
 port: 2114
 description: >-
   rbitcoin is a Bitcoin full node written in Rust that downloads and validates
@@ -37,7 +37,10 @@ description: >-
   The dashboard shows sync progress, block history, network traffic, peer
   connections, mempool capacity, uptime, and memory. Save peer limits, mempool
   capacity, and logging defaults in Settings, then restart the app to apply
-  them. Light and dark themes and refresh preferences are saved in your browser.
+  them. You can also enable an optional built-in BDK on-chain wallet from
+  Settings with coin control, UTXO freezing, RBF fee bumping, CPFP
+  acceleration, BIP-329 labels, and watch-only PSBT support. Light and dark
+  themes and refresh preferences are saved in your browser.
 
 
   Connect using the addresses shown in the dashboard:
@@ -54,16 +57,24 @@ gallery:
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/1.png
   - https://raw.githubusercontent.com/coreyphillips/rbitcoin-umbrel/main/rbitcoin-node/gallery/2.png
 releaseNotes: >-
-  This app packages rbitcoin 0.10.99 from upstream's master branch
-  (commit f7229486), a development snapshot toward 0.11.0.
-  It upgrades chain data from app 0.9.99-2 in place and resumes from
-  the saved height. This upgrade is one-way. To keep the
-  option to roll back, stop the app and copy its data directory before
-  updating. Umbrel backups exclude that directory.
+  This app packages the same rbitcoin 0.10.99 node binary (commit f7229486)
+  with a new opt-in built-in BDK on-chain wallet you can enable from Settings
+  without restarting the node.
 
 
-  The default inbound peer limit is now 200. Existing saved limits carry
-  over. The update supports both x86_64 and arm64 Umbrels.
+  The built-in wallet is disabled by default. When enabled, it connects
+  directly to your rbitcoin node over Electrum and supports hot wallets
+  (BIP84 Native SegWit or BIP86 Taproot, encrypted at rest with Argon2id and
+  ChaCha20-Poly1305) as well as watch-only wallets (descriptors, multipath
+  descriptors, multisig, and xpub/zpub/ypub with optional key origin). Features
+  include five coin selection strategies, UTXO freezing, multi-recipient
+  batching, consolidation, BIP 125 RBF fee bumping and cancellation, CPFP
+  acceleration, offline SVG QR codes, BIP-329 JSON Lines labels, and PSBT
+  inspection, signing, and broadcasting.
+
+
+  No chain-data migration or fresh sync is needed when updating from 0.10.99-1.
+  Supports both x86_64 and arm64 Umbrels.
 dependencies: []
 backupIgnore:
   - data
