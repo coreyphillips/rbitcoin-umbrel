@@ -35,7 +35,9 @@ By default, rbitcoin skips historical script and signature checks through mainne
 
 ## Settings and updates
 
-Use **Settings** in the dashboard to adjust peer limits, mempool capacity, or logging. Save your changes and restart the app from Umbrel to apply them. Saved settings carry over across updates. [Dashboard guide](docs/dashboard.md)
+Use **Settings** in the dashboard to adjust peer limits, mempool capacity, or logging. Save your changes and restart the app from Umbrel to apply them. Saved settings carry over across updates.
+
+You can also enable the optional built-in BDK on-chain wallet from **Settings** (disabled by default). Toggling it takes effect immediately without restarting the node, and supports encrypted hot wallets as well as watch-only PSBT workflows with coin selection, UTXO freezing, RBF, and CPFP. [Dashboard guide](docs/dashboard.md)
 
 When updating from app 0.9.99-2, rbitcoin 0.10.99 converts your chain data in place on first start. To keep the option to roll back, stop the app and copy `~/umbrel/app-data/rbitcoin-node/data` before updating. The old version needs that copy, and Umbrel backups exclude this directory. [Storage upgrade guide](https://github.com/rbitcoin-org/rbitcoin/blob/f7229486b1446215d4feb11b57c82ddb4bf663f4/docs/operator/storage.md#schema-upgrade)
 
